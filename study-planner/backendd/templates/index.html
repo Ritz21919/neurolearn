@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>StudySpark Planner</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">AI study planner</p>
+        <h1>StudySpark</h1>
+      </div>
+      <nav>
+        <a href="#planner">Planner</a>
+        <a href="#dashboard">Dashboard</a>
+        <a href="#admin">Teacher</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-copy">
+          <h2>Plan, study, test, revise, and finish with proof.</h2>
+          <p>Build a subject plan around your exam date, track every Pomodoro, attempt topic quizzes, and unlock teacher tests when the countdown ends.</p>
+          <button id="startLearning" class="primary">Start learning</button>
+        </div>
+        <div class="hero-panel" aria-label="Study overview">
+          <span>Today</span>
+          <strong>2 Pomodoros</strong>
+          <span>Next: Calculus limits</span>
+        </div>
+      </section>
+
+      <section id="planner" class="band hidden">
+        <div class="section-title">
+          <p class="eyebrow">Student planner</p>
+          <h2>Create subjects and timetable</h2>
+        </div>
+
+        <div class="workspace-grid">
+          <form id="plannerForm" class="panel">
+            <label>Subject name<input id="subjectName" placeholder="Physics"></label>
+            <label>Subtopics<input id="topicNames" placeholder="Motion, Work energy, Gravitation"></label>
+            <button type="button" id="addSubject">Add subject</button>
+            <div id="subjectList" class="list"></div>
+
+            <div class="form-row">
+              <label>Max study hours/day<input id="maxHours" type="number" min="1" max="10" value="3"></label>
+              <label>Start date<input id="startDate" type="date" required></label>
+              <label>Exam date<input id="examDate" type="date" required></label>
+            </div>
+            <button class="primary" type="submit">Generate AI timetable</button>
+          </form>
+
+          <aside class="panel">
+            <h3>Pomodoro</h3>
+            <div class="timer" id="timer">25:00</div>
+            <div class="button-row">
+              <button id="startPomodoro" type="button">Start studying</button>
+              <button id="resetPomodoro" type="button">Reset</button>
+            </div>
+            <p id="activeTopic" class="muted">Pick a timetable row to begin.</p>
+          </aside>
+        </div>
+
+        <div class="panel wide">
+          <div class="section-title small">
+            <h3>Editable timetable</h3>
+            <button id="confirmPlan" type="button">Confirm timetable</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Done</th><th>Date</th><th>Time</th><th>Type</th><th>Subject</th><th>Topic</th><th>Quiz</th></tr>
+              </thead>
+              <tbody id="timetableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="quizSection" class="band hidden">
+        <div class="section-title">
+          <p class="eyebrow">Topic quiz</p>
+          <h2 id="quizTitle">Quiz</h2>
+        </div>
+        <form id="quizForm" class="quiz"></form>
+        <div id="quizResult" class="quiz"></div>
+      </section>
+
+      <section id="dashboard" class="band">
+        <div class="section-title">
+          <p class="eyebrow">Progress dashboard</p>
+          <h2>Completion report</h2>
+        </div>
+        <div class="stats">
+          <div class="panel"><span>Completed slots</span><strong id="completedCount">0</strong></div>
+          <div class="panel"><span>Revision days reserved</span><strong>2-3</strong></div>
+          <div class="panel"><span>Certificate</span><button id="makeCertificate">Generate</button></div>
+        </div>
+        <div id="progressLog" class="list"></div>
+        <div id="certificate" class="certificate hidden"></div>
+      </section>
+
+      <section id="admin" class="band">
+        <div class="section-title">
+          <p class="eyebrow">Teacher admin</p>
+          <h2>Upload locked tests</h2>
+        </div>
+        <form id="testForm" class="panel">
+          <div class="form-row">
+            <label>Test title<input id="testTitle" placeholder="Midterm practice"></label>
+            <label>Open time<input id="opensAt" type="datetime-local"></label>
+            <label>Auth code<input id="authCode" placeholder="CLASS123"></label>
+          </div>
+          <label>Questions<textarea id="testQuestions" rows="4" placeholder="Paste teacher questions here"></textarea></label>
+          <button class="primary">Upload test</button>
+        </form>
+        <div id="testList" class="list"></div>
+      </section>
+    </main>
+
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+  </body>
+</html>
