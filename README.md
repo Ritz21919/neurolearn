@@ -40,3 +40,8 @@ https://1drv.ms/i/c/71c1073b3c4573ba/IQCURmAywvhMRK29VcfsuK0zAd4bM2tkydQ8DwU_7HR
 
 **Demo video:** https://youtu.be/WuTiV4mZV60
 
+## Future Scope
+
+- More features for teachers to check progress report of their students
+- "Secure Examination Vault" feature to conduct exams and check question paper leakage
+- Use of Stellar for "Blockchain Certificate Verification"
