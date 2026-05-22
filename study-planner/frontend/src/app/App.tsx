@@ -2535,6 +2535,7 @@ function PomodoroPage() {
   const [subtopic, setSubtopic] = useState("");
   const [records,  setRecords]  = useState<PomodoroRecord[]>([]);
   const [showSettings, setShowSettings] = useState(false);
+  const [recentBadge, setRecentBadge] = useState<BadgeTier | null>(null);
 
   // Keep fresh state accessible inside interval
   const ref = useRef({ mode, workDur, shortBreak, subject, subtopic, cyclePos });
@@ -2550,10 +2551,18 @@ function PomodoroPage() {
           const { mode, workDur, shortBreak, subject, subtopic, cyclePos } = ref.current;
           setRunning(false);
           if (mode === "work") {
-            setRecords(prev => [...prev, {
-              id: genId(), subject: subject || "Unnamed", subtopic: subtopic || "—",
-              completedAt: Date.now(), durationMins: workDur, sessionNum: prev.length + 1,
-            }]);
+            setRecords(prev => {
+              const nextCount = prev.length + 1;
+              const newRecord = {
+                id: genId(), subject: subject || "Unnamed", subtopic: subtopic || "—",
+                completedAt: Date.now(), durationMins: workDur, sessionNum: nextCount,
+              };
+              const badge = BADGE_TIERS.find(b => b.count === nextCount);
+              if (badge) {
+                setRecentBadge(badge);
+              }
+              return [...prev, newRecord];
+            });
             const nextCycle = (cyclePos + 1) % 4;
             setCyclePos(nextCycle);
             if (nextCycle === 0) { setMode("long");  setSecs(15 * 60); }
@@ -2600,6 +2609,15 @@ function PomodoroPage() {
   const modeLabel  = mode === "work" ? "FOCUS" : mode === "short" ? "SHORT BREAK" : "LONG BREAK";
   const modeColor  = mode === "work" ? "#00e5ff" : mode === "short" ? "#4ade80" : "#c084fc";
   const modeDark   = mode === "work" ? "dark:text-cyan-400 text-blue-600" : mode === "short" ? "dark:text-green-400 text-green-600" : "dark:text-purple-400 text-purple-600";
+
+  const earnedBadges = BADGE_TIERS.filter(b => records.length >= b.count);
+  const nextBadge = BADGE_TIERS.find(b => records.length < b.count);
+
+  useEffect(() => {
+    if (!recentBadge) return;
+    const timer = window.setTimeout(() => setRecentBadge(null), 4200);
+    return () => window.clearTimeout(timer);
+  }, [recentBadge]);
 
   return (
     <div className="pt-16 min-h-screen dark:bg-[#050508] bg-[#f8faff]">
@@ -2745,6 +2763,57 @@ function PomodoroPage() {
                   <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider">{s.label}</p>
                 </div>
               ))}
+            </div>
+
+            {/* Badges panel */}
+            <div className="space-y-4">
+              {recentBadge && (
+                <div className="card p-4 border border-cyan-200/80 dark:border-cyan-400/20 bg-cyan-50/80 dark:bg-cyan-500/10">
+                  <div className="flex items-start gap-3">
+                    <div className="grid place-items-center w-12 h-12 rounded-2xl bg-white dark:bg-black/20 ring-1 ring-cyan-200/80 dark:ring-cyan-500/20 text-cyan-500">
+                      <recentBadge.icon size={20} />
+                    </div>
+                    <div>
+                      <p className="text-[11px] uppercase tracking-[0.35em] font-semibold text-cyan-600 dark:text-cyan-300 mb-1">Badge Earned</p>
+                      <h3 className="font-semibold text-sm dark:text-white text-gray-900">{recentBadge.title}</h3>
+                      <p className="text-xs dark:text-gray-400 text-gray-500 mt-1">{recentBadge.description}</p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="card p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <div>
+                    <p className="text-xs dark:text-gray-400 text-gray-500 font-semibold uppercase tracking-wider">Completion Badges</p>
+                    <p className="text-[11px] dark:text-gray-500 text-gray-400 mt-1">Earn badges as you complete study sessions.</p>
+                  </div>
+                  <div className="text-xs font-mono-jb dark:text-white text-gray-900">{earnedBadges.length} unlocked</div>
+                </div>
+                <div className="flex flex-wrap gap-2 mb-3">
+                  {earnedBadges.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-white/5 p-3 text-xs text-gray-500 dark:text-gray-400">Complete your first session to unlock a badge.</div>
+                  ) : earnedBadges.map(badge => {
+                    const Icon = badge.icon;
+                    return (
+                      <div key={badge.count} className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900 px-3 py-2 shadow-sm">
+                        <span className={`inline-flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br ${badge.accent} text-white`}>
+                          <Icon size={14} />
+                        </span>
+                        <div>
+                          <p className="text-sm font-medium dark:text-white text-gray-900">{badge.title}</p>
+                          <p className="text-[11px] dark:text-gray-400 text-gray-500">{badge.description}</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {nextBadge && (
+                  <div className="rounded-2xl bg-blue-50 dark:bg-white/5 p-3 text-xs text-gray-700 dark:text-gray-300 border border-blue-100 dark:border-white/10">
+                    Next badge: <span className="font-semibold dark:text-white text-gray-900">{nextBadge.title}</span> at <span className="font-mono-jb">{nextBadge.count}</span> sessions.
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Session progress chart */}
