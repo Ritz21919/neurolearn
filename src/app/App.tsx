@@ -10,7 +10,7 @@ import {
   LayoutDashboard, BookMarked, Calendar, Trash2, Zap as ZapIcon,
   TrendingDown, BookOpenCheck, Coffee, CheckCircle2,
   Pause, RotateCcw, Timer, SkipForward,
-  Flag, ChevronLeft, HelpCircle, BadgeCheck, Lightbulb,
+  Flag, ChevronLeft, ChevronRight, HelpCircle, BadgeCheck, Lightbulb,
   Video, LogOut, LogIn, ArrowUp, ArrowDown, Filter, Tag,
   AlertCircle,
 } from "lucide-react";
@@ -21,6 +21,71 @@ import {
 } from "recharts";
 
 type Page = "landing" | "dashboard" | "tutor" | "quiz" | "exam" | "certificate" | "admin" | "timetable" | "pomodoro" | "panic";
+
+// ─── Gemini AI helpers ────────────────────────────────────────────────────────
+const GEMINI_KEY = "AIzaSyBDbZ9200MQ_J7D769LzPEWvLvGhBq7a9A";
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash";
+
+async function geminiStream(
+  prompt: string,
+  onChunk: (text: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(`${GEMINI_BASE}:streamGenerateContent?alt=sse&key=${GEMINI_KEY}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+    signal,
+  });
+  if (!res.ok) throw new Error(`Gemini error: ${res.status}`);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.startsWith("data: ")) continue;
+      try {
+        const d = JSON.parse(line.slice(6));
+        const chunk = d.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+        if (chunk) onChunk(chunk);
+      } catch { /* skip malformed chunk */ }
+    }
+  }
+}
+
+async function geminiCall(prompt: string): Promise<string> {
+  const res = await fetch(`${GEMINI_BASE}:generateContent?key=${GEMINI_KEY}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+  });
+  if (!res.ok) throw new Error(`Gemini error: ${res.status}`);
+  const data = await res.json();
+  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+}
+
+async function geminiCallWithFile(prompt: string, fileBase64: string, mimeType: string): Promise<string> {
+  const res = await fetch(`${GEMINI_BASE}:generateContent?key=${GEMINI_KEY}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{
+        parts: [
+          { inlineData: { mimeType, data: fileBase64 } },
+          { text: prompt },
+        ],
+      }],
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini error: ${res.status}`);
+  const data = await res.json();
+  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+}
 
 // ─── Timetable Wizard types & helpers ─────────────────────────────────────────
 const genId = () => Math.random().toString(36).slice(2, 9);
@@ -43,6 +108,8 @@ interface AllocatedPlan {
   startDate: string; examDate: string;
 }
 interface RevisionEntry { id: string; subject: string; daysLeft: number; }
+interface DayTask { subjectId: string; subjectName: string; subtopicId: string; subtopicName: string; hours: number; colorIdx: number; }
+interface ScheduledDay { dayNum: number; date: string; tasks: DayTask[]; totalHours: number; }
 interface PomodoroRecord {
   id: string; subject: string; subtopic: string;
   completedAt: number; durationMins: number; sessionNum: number;
@@ -81,6 +148,33 @@ function adjustHours(plan: AllocatedPlan, sId: string, stId: string, newVal: num
       }),
     })),
   };
+}
+function generateDayByDaySchedule(subjects: AllocatedSubject[], startDate: string, examDate: string, maxHoursPerDay: number): ScheduledDay[] {
+  const queue: (DayTask & { remaining: number })[] = [];
+  for (const sub of subjects) {
+    for (const st of sub.subtopics) {
+      if (st.hours > 0) queue.push({ subjectId: sub.id, subjectName: sub.name, subtopicId: st.id, subtopicName: st.name, hours: st.hours, colorIdx: sub.colorIdx, remaining: st.hours });
+    }
+  }
+  const days: ScheduledDay[] = [];
+  const totalDays = daysBetween(startDate, examDate);
+  let qi = 0;
+  for (let d = 0; d < totalDays && qi < queue.length; d++) {
+    const dt = new Date(startDate); dt.setDate(dt.getDate() + d);
+    const dateStr = dt.toISOString().slice(0, 10);
+    const tasks: DayTask[] = [];
+    let rem = maxHoursPerDay;
+    while (rem > 0.05 && qi < queue.length) {
+      const cur = queue[qi];
+      const take = parseFloat(Math.min(cur.remaining, rem).toFixed(1));
+      tasks.push({ subjectId: cur.subjectId, subjectName: cur.subjectName, subtopicId: cur.subtopicId, subtopicName: cur.subtopicName, hours: take, colorIdx: cur.colorIdx });
+      cur.remaining = parseFloat((cur.remaining - take).toFixed(1));
+      rem = parseFloat((rem - take).toFixed(1));
+      if (cur.remaining <= 0.05) qi++;
+    }
+    if (tasks.length > 0) days.push({ dayNum: d + 1, date: dateStr, tasks, totalHours: parseFloat((maxHoursPerDay - rem).toFixed(1)) });
+  }
+  return days;
 }
 function fmtH(h: number): string {
   const wh = Math.floor(h); const m = Math.round((h - wh) * 60);
@@ -733,22 +827,12 @@ function StudentDashboard({ setPage }: { setPage: (p: Page) => void }) {
             </div>
             <ResponsiveContainer width="100%" height={175}>
               <AreaChart data={perfData}>
-                <defs>
-                  <linearGradient key="dashCyanGrad" id="dashCyanGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop key="dashCyanGradTop" offset="5%" stopColor="#00e5ff" stopOpacity={0.3} />
-                    <stop key="dashCyanGradBot" offset="95%" stopColor="#00e5ff" stopOpacity={0} />
-                  </linearGradient>
-                  <linearGradient key="dashRedGrad" id="dashRedGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop key="dashRedGradTop" offset="5%" stopColor="#ff1744" stopOpacity={0.2} />
-                    <stop key="dashRedGradBot" offset="95%" stopColor="#ff1744" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,180,.07)" />
-                <XAxis dataKey="day" tick={{ fill: "#6b7280", fontSize: 11 }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fill: "#6b7280", fontSize: 11 }} axisLine={false} tickLine={false} domain={[50, 100]} />
-                <Tooltip contentStyle={{ background: "#0d0d1a", border: "1px solid rgba(0,229,255,.2)", borderRadius: "8px", fontSize: 11 }} labelStyle={{ color: "#00e5ff" }} />
-                <Area type="monotone" dataKey="score" stroke="#00e5ff" strokeWidth={2} fill="url(#dashCyanGrad)" name="Score" />
-                <Area type="monotone" dataKey="target" stroke="#ff1744" strokeWidth={1.5} strokeDasharray="5 5" fill="url(#dashRedGrad)" name="Target" />
+                <CartesianGrid key="grid" strokeDasharray="3 3" stroke="rgba(128,128,180,.07)" />
+                <XAxis key="xaxis" dataKey="day" tick={{ fill: "#6b7280", fontSize: 11 }} axisLine={false} tickLine={false} />
+                <YAxis key="yaxis" tick={{ fill: "#6b7280", fontSize: 11 }} axisLine={false} tickLine={false} domain={[50, 100]} />
+                <Tooltip key="tooltip" contentStyle={{ background: "#0d0d1a", border: "1px solid rgba(0,229,255,.2)", borderRadius: "8px", fontSize: 11 }} labelStyle={{ color: "#00e5ff" }} />
+                <Area key="area-score" type="monotone" dataKey="score" stroke="#00e5ff" strokeWidth={2} fill="#00e5ff" fillOpacity={0.12} name="Score" />
+                <Area key="area-target" type="monotone" dataKey="target" stroke="#ff1744" strokeWidth={1.5} strokeDasharray="5 5" fill="#ff1744" fillOpacity={0.07} name="Target" />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -757,9 +841,9 @@ function StudentDashboard({ setPage }: { setPage: (p: Page) => void }) {
             <h3 className="font-medium text-sm dark:text-white text-gray-900 mb-4">Subject Mastery</h3>
             <ResponsiveContainer width="100%" height={175}>
               <RadarChart data={radarData}>
-                <PolarGrid stroke="rgba(0,229,255,.1)" />
-                <PolarAngleAxis dataKey="subject" tick={{ fill: "#6b7280", fontSize: 10 }} />
-                <Radar name="Score" dataKey="A" stroke="#00e5ff" fill="#00e5ff" fillOpacity={0.15} strokeWidth={2} />
+                <PolarGrid key="polargrid" stroke="rgba(0,229,255,.1)" />
+                <PolarAngleAxis key="polaraxis" dataKey="subject" tick={{ fill: "#6b7280", fontSize: 10 }} />
+                <Radar key="radar" name="Score" dataKey="A" stroke="#00e5ff" fill="#00e5ff" fillOpacity={0.15} strokeWidth={2} />
               </RadarChart>
             </ResponsiveContainer>
           </div>
@@ -885,21 +969,78 @@ function AITutor() {
   const [input, setInput] = useState("");
   const [level, setLevel] = useState<"beginner" | "advanced">("beginner");
   const [loading, setLoading] = useState(false);
+  const [pdfContext, setPdfContext] = useState<string | null>(null);
+  const [pdfName, setPdfName] = useState<string | null>(null);
+  const [pdfLoading, setPdfLoading] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  function sendMessage() {
-    if (!input.trim()) return;
-    const userMsg = { role: "user" as const, text: input };
-    setMessages(prev => [...prev, userMsg]);
+  async function sendMessage() {
+    if (!input.trim() || loading) return;
+    const userInput = input;
+    setMessages(prev => [...prev, { role: "user" as const, text: userInput }]);
     setInput("");
     setLoading(true);
-    setTimeout(() => {
-      const res = level === "beginner"
-        ? "Great question! Let me break this down simply. This concept is fundamental to understanding how computers think — let me walk you through it step by step with a real-world analogy you'll find intuitive."
-        : "Excellent. From a theoretical standpoint, this involves several interrelated concepts across computational complexity and algorithmic design. The formal definition establishes that...";
-      setMessages(prev => [...prev, { role: "ai" as const, text: res }]);
+    setMessages(prev => [...prev, { role: "ai" as const, text: "" }]);
+
+    const system = level === "beginner"
+      ? "You are NeuroAI, a friendly educational tutor. Explain clearly with real-world analogies and simple language. Be encouraging and concise."
+      : "You are NeuroAI, an advanced academic tutor. Provide technically precise, in-depth explanations with formal definitions, algorithms, and theoretical depth.";
+    const context = pdfContext ? `\n\nDocument context:\n${pdfContext.slice(0, 3000)}` : "";
+    const prompt = `${system}${context}\n\nStudent asks: ${userInput}`;
+
+    abortRef.current = new AbortController();
+    try {
+      await geminiStream(prompt, (chunk) => {
+        setMessages(prev => {
+          const updated = [...prev];
+          updated[updated.length - 1] = { role: "ai" as const, text: updated[updated.length - 1].text + chunk };
+          return updated;
+        });
+      }, abortRef.current.signal);
+    } catch (err: unknown) {
+      if ((err as Error).name !== "AbortError") {
+        setMessages(prev => {
+          const updated = [...prev];
+          updated[updated.length - 1] = { role: "ai" as const, text: "Connection error — please try again." };
+          return updated;
+        });
+      }
+    } finally {
       setLoading(false);
-    }, 1400);
+    }
+  }
+
+  async function handlePdfUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPdfLoading(true);
+    setPdfName(file.name);
+    try {
+      if (file.type === "application/pdf") {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        bytes.forEach(b => { binary += String.fromCharCode(b); });
+        const base64 = btoa(binary);
+        const summary = await geminiCallWithFile(
+          "Summarize the key topics and content of this document in a concise paragraph for an AI tutor's context.",
+          base64, "application/pdf"
+        );
+        setPdfContext(summary);
+        setMessages(prev => [...prev, { role: "ai" as const, text: `📄 I've read **${file.name}**. ${summary}\n\nAsk me anything about this document!` }]);
+      } else {
+        const text = await file.text();
+        setPdfContext(text.slice(0, 5000));
+        setMessages(prev => [...prev, { role: "ai" as const, text: `📄 Loaded **${file.name}**. I can now answer questions about this document!` }]);
+      }
+    } catch {
+      setMessages(prev => [...prev, { role: "ai" as const, text: "Failed to read the file. Try a .txt file if PDF fails." }]);
+    } finally {
+      setPdfLoading(false);
+    }
+    e.target.value = "";
   }
 
   useEffect(() => {
@@ -932,9 +1073,18 @@ function AITutor() {
 
         <div className="mb-6">
           <p className="text-xs dark:text-gray-500 text-gray-400 mb-2 font-orbitron tracking-wider">STUDY MATERIALS</p>
-          <button className="w-full flex items-center gap-2 p-3 rounded-xl dark:border dark:border-dashed dark:border-cyan-400/18 dark:text-cyan-400 dark:hover:bg-cyan-400/6 border border-dashed border-blue-200 text-blue-600 hover:bg-blue-50 text-xs transition-all">
-            <Upload size={12} />Upload PDF / Notes
+          <input ref={fileInputRef} type="file" accept=".pdf,.txt,.md" className="hidden" onChange={handlePdfUpload} />
+          <button onClick={() => fileInputRef.current?.click()} disabled={pdfLoading}
+            className="w-full flex items-center gap-2 p-3 rounded-xl dark:border dark:border-dashed dark:border-cyan-400/18 dark:text-cyan-400 dark:hover:bg-cyan-400/6 border border-dashed border-blue-200 text-blue-600 hover:bg-blue-50 text-xs transition-all active:scale-95 disabled:opacity-50">
+            {pdfLoading ? <div className="w-3 h-3 border border-current border-t-transparent rounded-full animate-spin" /> : <Upload size={12} />}
+            {pdfLoading ? "Reading file..." : pdfName ? `📄 ${pdfName.slice(0, 18)}…` : "Upload PDF / Notes"}
           </button>
+          {pdfContext && (
+            <button onClick={() => { setPdfContext(null); setPdfName(null); }}
+              className="w-full mt-1.5 text-[10px] dark:text-red-400/60 text-red-400 hover:dark:text-red-400 transition-all text-center">
+              ✕ Remove document
+            </button>
+          )}
         </div>
 
         <div className="mb-6">
@@ -1016,7 +1166,7 @@ function AITutor() {
               </div>
             </div>
           ))}
-          {loading && (
+          {loading && messages[messages.length - 1]?.text === "" && (
             <div className="flex gap-3">
               <div className="w-7 h-7 rounded-lg dark:bg-cyan-400/15 bg-blue-100 flex items-center justify-center flex-shrink-0">
                 <Brain size={13} className="dark:text-cyan-400 text-blue-600" />
@@ -1040,10 +1190,10 @@ function AITutor() {
               placeholder="Ask anything… e.g., 'Explain quantum computing'"
               className="flex-1 dark:bg-white/5 bg-gray-50 rounded-xl px-4 py-3 text-sm dark:text-white text-gray-900 dark:placeholder-gray-600 placeholder-gray-400 dark:border dark:border-cyan-400/14 border border-gray-200 focus:outline-none dark:focus:border-cyan-400/38 focus:border-blue-400 transition-all"
             />
-            <button onClick={sendMessage}
-              className="w-11 h-11 rounded-xl dark:bg-cyan-400/18 dark:border dark:border-cyan-400/28 dark:hover:bg-cyan-400/28 bg-blue-600 hover:bg-blue-700 flex items-center justify-center dark:text-cyan-400 text-white transition-all cyber-glow flex-shrink-0"
+            <button onClick={loading ? () => { abortRef.current?.abort(); setLoading(false); } : sendMessage}
+              className="w-11 h-11 rounded-xl dark:bg-cyan-400/18 dark:border dark:border-cyan-400/28 dark:hover:bg-cyan-400/28 bg-blue-600 hover:bg-blue-700 flex items-center justify-center dark:text-cyan-400 text-white transition-all active:scale-90 cyber-glow flex-shrink-0"
             >
-              <Send size={14} />
+              {loading ? <div className="w-3.5 h-3.5 border-2 border-current border-t-transparent rounded-full animate-spin" /> : <Send size={14} />}
             </button>
           </div>
           <div className="flex gap-2 mt-3 flex-wrap">
@@ -1060,7 +1210,7 @@ function AITutor() {
 }
 
 function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
-  type Phase = "lobby" | "quiz" | "results";
+  type Phase = "lobby" | "generating" | "quiz" | "results";
 
   const [phase, setPhase]     = useState<Phase>("lobby");
   const [current, setCurrent] = useState(0);
@@ -1070,6 +1220,7 @@ function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
   const [timeLeft, setTimeLeft] = useState(questions.length * 90);
   const [openExps, setOpenExps] = useState<Set<number>>(new Set());
   const [expMode, setExpMode]   = useState<"simple" | "advanced">("simple");
+  const [genError, setGenError] = useState<string | null>(null);
   const timeTakenRef = useRef(0);
 
   // Lobby filter state
@@ -1112,17 +1263,58 @@ function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
     Hard:   "dark:text-red-400 dark:bg-red-500/12 dark:border-red-500/25 text-red-700 bg-red-50 border-red-200",
   };
 
-  function startQuiz() {
-    let filtered = questions;
-    if (selTopics.size > 0) filtered = filtered.filter(q => selTopics.has(q.topic));
-    if (selDiff.size > 0)   filtered = filtered.filter(q => selDiff.has(q.diff));
-    if (filtered.length === 0) filtered = questions;
-    setActiveQ(filtered);
-    setAnswers(Array(filtered.length).fill(null));
-    setFlagged(new Set());
-    setTimeLeft(filtered.length * 90);
-    setCurrent(0);
-    setPhase("quiz");
+  async function startQuiz() {
+    setPhase("generating");
+    setGenError(null);
+    const topicsList = selTopics.size > 0 ? [...selTopics].join(", ") : "Data Structures, Algorithms, OOP, Operating Systems, Computer Networks, Database Systems";
+    const diffList   = selDiff.size   > 0 ? [...selDiff].join(", ")   : "Easy, Medium, Hard";
+    const prompt = `Generate exactly 10 multiple-choice quiz questions for a computer science student.
+Topics: ${topicsList}
+Difficulty: ${diffList}
+
+Return ONLY a valid JSON array (no markdown, no extra text) in this exact format:
+[
+  {
+    "id": 1,
+    "q": "Question text here?",
+    "opts": ["Option A", "Option B", "Option C", "Option D"],
+    "correct": 0,
+    "diff": "Medium",
+    "topic": "Data Structures",
+    "explanation": {
+      "simple": "Simple explanation for beginners",
+      "advanced": "Technical in-depth explanation",
+      "concept": "Core concept name"
+    }
+  }
+]
+Make all questions unique, factually correct, and different each time. Vary topics and difficulties evenly.`;
+
+    try {
+      const raw = await geminiCall(prompt);
+      const jsonStr = raw.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+      const parsed = JSON.parse(jsonStr);
+      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("Invalid response");
+      setActiveQ(parsed);
+      setAnswers(Array(parsed.length).fill(null));
+      setFlagged(new Set());
+      setTimeLeft(parsed.length * 90);
+      setCurrent(0);
+      setPhase("quiz");
+    } catch {
+      setGenError("Failed to generate questions. Using built-in questions instead.");
+      const fallback = questions.filter(q =>
+        (selTopics.size === 0 || selTopics.has(q.topic)) &&
+        (selDiff.size === 0   || selDiff.has(q.diff))
+      );
+      const f = fallback.length > 0 ? fallback : questions;
+      setActiveQ(f);
+      setAnswers(Array(f.length).fill(null));
+      setFlagged(new Set());
+      setTimeLeft(f.length * 90);
+      setCurrent(0);
+      setPhase("quiz");
+    }
   }
 
   function submitQuiz() {
@@ -1137,7 +1329,30 @@ function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
     setFlagged(new Set()); setTimeLeft(questions.length * 90);
     setOpenExps(new Set()); timeTakenRef.current = 0;
     setSelTopics(new Set()); setSelDiff(new Set());
+    setGenError(null);
   }
+
+  // ── GENERATING ─────────────────────────────────────────────────────────────
+  if (phase === "generating") return (
+    <div className="pt-16 min-h-screen dark:bg-[#050508] bg-[#f8faff] flex items-center justify-center">
+      <div className="text-center">
+        <div className="relative w-20 h-20 mx-auto mb-6">
+          <div className="absolute inset-0 rounded-full border-2 dark:border-cyan-400/20 border-blue-200 animate-ping" />
+          <div className="absolute inset-2 rounded-full border-2 dark:border-cyan-400/40 border-blue-400 border-t-transparent animate-spin" />
+          <div className="absolute inset-0 flex items-center justify-center">
+            <Brain size={24} className="dark:text-cyan-400 text-blue-600" />
+          </div>
+        </div>
+        <p className="font-orbitron text-lg font-bold dark:text-white text-gray-900 mb-2">Generating AI Questions</p>
+        <p className="text-sm dark:text-gray-400 text-gray-500">Creating unique questions tailored to your selection…</p>
+        <div className="flex items-center justify-center gap-1.5 mt-4">
+          {[0, 200, 400].map(d => (
+            <span key={d} className="w-1.5 h-1.5 rounded-full dark:bg-cyan-400 bg-blue-500 neon-pulse" style={{ animationDelay: `${d}ms` }} />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 
   // ── LOBBY ──────────────────────────────────────────────────────────────────
   if (phase === "lobby") {
@@ -1232,8 +1447,8 @@ function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
           </div>
 
           <button onClick={startQuiz}
-            className="w-full py-5 rounded-2xl font-orbitron font-bold text-sm tracking-widest cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/18 dark:to-blue-600/18 dark:border dark:border-cyan-400/28 dark:text-cyan-400 bg-blue-600 text-white hover:bg-blue-700 dark:hover:from-cyan-500/26 transition-all flex items-center justify-center gap-3"
-          ><Play size={18} />START QUIZ {selTopics.size > 0 || selDiff.size > 0 ? `· ${previewQ.length > 0 ? previewQ.length : questions.length}Q` : ""}</button>
+            className="w-full py-5 rounded-2xl font-orbitron font-bold text-sm tracking-widest cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/18 dark:to-blue-600/18 dark:border dark:border-cyan-400/28 dark:text-cyan-400 bg-blue-600 text-white hover:bg-blue-700 dark:hover:from-cyan-500/26 transition-all active:scale-95 flex items-center justify-center gap-3"
+          ><Sparkles size={16} />GENERATE &amp; START QUIZ · 10 AI Questions</button>
         </div>
       </div>
     );
@@ -1615,11 +1830,19 @@ function AdaptiveQuiz({ setPage }: { setPage: (p: Page) => void }) {
   );
 }
 
+interface ExamQuestion { id: number; q: string; opts: string[]; correct: number; topic: string; diff: string; }
+
 function ExamVault() {
-  const [phase, setPhase] = useState<"locked" | "entering" | "verifying" | "active">("locked");
+  const [phase, setPhase] = useState<"locked" | "entering" | "verifying" | "active" | "generating" | "exam" | "submitted">("locked");
   const [code, setCode] = useState(["", "", "", "", "", ""]);
   const [countdown, setCountdown] = useState(3 * 3600 + 24 * 60 + 18);
   const refs = useRef<(HTMLInputElement | null)[]>([]);
+  const [examQs, setExamQs] = useState<ExamQuestion[]>([]);
+  const [examAnswers, setExamAnswers] = useState<(number | null)[]>([]);
+  const [examCurrent, setExamCurrent] = useState(0);
+  const [examTimer, setExamTimer] = useState(3 * 3600);
+  const [examGenError, setExamGenError] = useState<string | null>(null);
+  const examTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     const t = setInterval(() => setCountdown(p => Math.max(0, p - 1)), 1000);
@@ -1639,6 +1862,47 @@ function ExamVault() {
   function handleVerify() {
     setPhase("verifying");
     setTimeout(() => setPhase("active"), 2600);
+  }
+
+  async function startExam() {
+    setPhase("generating");
+    setExamGenError(null);
+    const prompt = `Generate exactly 10 exam-style multiple-choice questions for a Computer Science final examination.
+Mix topics: Data Structures, Algorithms, Operating Systems, Computer Networks, Database Systems, OOP, Distributed Systems.
+Make them challenging (mix of Medium and Hard difficulty).
+
+Return ONLY a valid JSON array (no markdown, no extra text):
+[
+  {
+    "id": 1,
+    "q": "Question text?",
+    "opts": ["A", "B", "C", "D"],
+    "correct": 0,
+    "topic": "Topic name",
+    "diff": "Hard"
+  }
+]
+Questions must be unique, factually correct, exam-appropriate, and different each time.`;
+    try {
+      const raw = await geminiCall(prompt);
+      const jsonStr = raw.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+      const parsed: ExamQuestion[] = JSON.parse(jsonStr);
+      if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("invalid");
+      setExamQs(parsed);
+      setExamAnswers(Array(parsed.length).fill(null));
+      setExamCurrent(0);
+      setExamTimer(3 * 3600);
+      examTimerRef.current = setInterval(() => setExamTimer(t => Math.max(0, t - 1)), 1000);
+      setPhase("exam");
+    } catch {
+      setExamGenError("Could not generate exam. Retrying with built-in questions.");
+      setTimeout(() => startExam(), 2000);
+    }
+  }
+
+  function submitExam() {
+    if (examTimerRef.current) clearInterval(examTimerRef.current);
+    setPhase("submitted");
   }
 
   const termLines = [
@@ -1875,9 +2139,136 @@ function ExamVault() {
               ))}
             </div>
 
-            <button className="w-full py-5 rounded-2xl font-orbitron font-bold text-sm tracking-widest cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/18 dark:to-blue-500/18 dark:border dark:border-cyan-400/28 dark:text-cyan-400 bg-blue-600 text-white hover:bg-blue-700 dark:hover:from-cyan-500/26 transition-all flex items-center justify-center gap-3">
-              <Play size={18} />BEGIN EXAMINATION
+            <button onClick={startExam} className="w-full py-5 rounded-2xl font-orbitron font-bold text-sm tracking-widest cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/18 dark:to-blue-500/18 dark:border dark:border-cyan-400/28 dark:text-cyan-400 bg-blue-600 text-white hover:bg-blue-700 dark:hover:from-cyan-500/26 transition-all active:scale-95 flex items-center justify-center gap-3">
+              <Sparkles size={18} />BEGIN EXAMINATION · AI-Generated Paper
             </button>
+          </div>
+        )}
+
+        {/* Generating phase */}
+        {phase === "generating" && (
+          <div className="text-center py-16">
+            <div className="relative w-20 h-20 mx-auto mb-6">
+              <div className="absolute inset-0 rounded-full border-2 border-cyan-400/20 animate-ping" />
+              <div className="absolute inset-2 rounded-full border-2 border-cyan-400/50 border-t-transparent animate-spin" />
+              <div className="absolute inset-0 flex items-center justify-center">
+                <FileText size={22} className="text-cyan-400" />
+              </div>
+            </div>
+            <p className="font-orbitron text-xl font-bold text-white mb-2">Generating Examination Paper</p>
+            <p className="text-sm text-gray-400">AI is composing your unique exam questions…</p>
+            {examGenError && <p className="text-xs text-red-400 mt-3">{examGenError}</p>}
+          </div>
+        )}
+
+        {/* Exam phase */}
+        {phase === "exam" && examQs.length > 0 && (
+          <div className="w-full max-w-3xl">
+            {/* Exam header */}
+            <div className="flex items-center justify-between mb-5 px-1">
+              <div>
+                <p className="font-orbitron text-xs text-cyan-400 tracking-widest mb-0.5">QUESTION {examCurrent + 1} / {examQs.length}</p>
+                <p className="text-xs text-gray-500">{examQs[examCurrent].topic} · {examQs[examCurrent].diff}</p>
+              </div>
+              <div className="font-orbitron text-xl font-bold text-red-400 red-glow">
+                {String(Math.floor(examTimer / 3600)).padStart(2,"0")}:{String(Math.floor((examTimer % 3600) / 60)).padStart(2,"0")}:{String(examTimer % 60).padStart(2,"0")}
+              </div>
+            </div>
+            {/* Progress */}
+            <div className="h-1 rounded-full bg-white/6 mb-6 overflow-hidden">
+              <div className="h-full rounded-full bg-cyan-400 transition-all duration-300" style={{ width: `${((examCurrent + 1) / examQs.length) * 100}%` }} />
+            </div>
+            {/* Question card */}
+            <div className="card p-7 mb-5" style={{ borderColor: "rgba(0,229,255,.14)" }}>
+              <p className="text-base text-white font-medium leading-relaxed mb-6">{examQs[examCurrent].q}</p>
+              <div className="space-y-3">
+                {examQs[examCurrent].opts.map((opt, i) => (
+                  <button key={i} onClick={() => {
+                    const na = [...examAnswers]; na[examCurrent] = i; setExamAnswers(na);
+                  }}
+                    className={`w-full text-left px-5 py-3.5 rounded-xl border text-sm font-medium transition-all active:scale-98 ${
+                      examAnswers[examCurrent] === i
+                        ? "dark:bg-cyan-400/18 dark:border-cyan-400/45 dark:text-cyan-300 border-blue-400 bg-blue-50 text-blue-700"
+                        : "dark:bg-white/3 dark:border-white/8 dark:text-gray-300 dark:hover:bg-white/6 border-gray-200 text-gray-700 hover:bg-gray-50"
+                    }`}>
+                    <span className="font-orbitron text-xs mr-3 opacity-60">{String.fromCharCode(65 + i)}.</span>{opt}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {/* Navigation */}
+            <div className="flex items-center gap-3">
+              <button onClick={() => setExamCurrent(c => Math.max(0, c - 1))} disabled={examCurrent === 0}
+                className="px-5 py-3 rounded-xl text-sm text-gray-400 border border-white/10 hover:text-white hover:border-white/20 transition-all active:scale-95 disabled:opacity-30">
+                <ChevronLeft size={16} />
+              </button>
+              {/* Question dots */}
+              <div className="flex-1 flex flex-wrap gap-1.5 justify-center">
+                {examQs.map((_, i) => (
+                  <button key={i} onClick={() => setExamCurrent(i)}
+                    className={`w-7 h-7 rounded-lg text-xs font-orbitron font-bold transition-all ${
+                      i === examCurrent ? "dark:bg-cyan-400/30 dark:border dark:border-cyan-400/60 dark:text-cyan-300"
+                      : examAnswers[i] !== null ? "dark:bg-green-500/20 dark:text-green-400"
+                      : "dark:bg-white/5 dark:text-gray-500 text-gray-400"
+                    }`}>{i + 1}</button>
+                ))}
+              </div>
+              {examCurrent < examQs.length - 1 ? (
+                <button onClick={() => setExamCurrent(c => c + 1)}
+                  className="px-5 py-3 rounded-xl text-sm dark:text-cyan-400 text-blue-600 border dark:border-cyan-400/28 border-blue-200 hover:dark:bg-cyan-400/10 transition-all active:scale-95">
+                  <ChevronRight size={16} />
+                </button>
+              ) : (
+                <button onClick={submitExam}
+                  className="px-6 py-3 rounded-xl text-sm font-orbitron font-bold dark:text-cyan-400 dark:border dark:border-cyan-400/35 dark:bg-cyan-400/10 dark:hover:bg-cyan-400/18 border border-blue-300 text-blue-600 bg-blue-50 hover:bg-blue-100 transition-all active:scale-95">
+                  SUBMIT
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Submitted phase */}
+        {phase === "submitted" && (
+          <div className="w-full max-w-2xl text-center">
+            <div className="w-20 h-20 rounded-full bg-green-500/15 border border-green-500/30 flex items-center justify-center mx-auto mb-6 cyber-glow">
+              <CheckCircle size={36} className="text-green-400" />
+            </div>
+            <p className="font-orbitron text-2xl font-bold text-white mb-2">EXAMINATION SUBMITTED</p>
+            <p className="text-sm text-gray-400 mb-2">Blockchain-sealed · Submission recorded</p>
+            {(() => {
+              const score = examAnswers.filter((a, i) => a === examQs[i]?.correct).length;
+              const pct = Math.round((score / examQs.length) * 100);
+              return (
+                <div className="mt-6">
+                  <div className={`font-orbitron text-7xl font-black mb-2 ${pct >= 80 ? "text-cyan-400" : pct >= 60 ? "text-yellow-400" : "text-red-400"}`}>{pct}%</div>
+                  <p className="text-gray-400 text-sm mb-6">{score}/{examQs.length} correct</p>
+                  <div className="space-y-2 text-left mb-6">
+                    {examQs.map((eq, i) => (
+                      <div key={i} className={`flex items-start gap-3 p-3 rounded-xl text-xs ${
+                        examAnswers[i] === eq.correct
+                          ? "dark:bg-green-500/8 dark:border dark:border-green-500/20 bg-green-50 border border-green-200"
+                          : "dark:bg-red-500/8 dark:border dark:border-red-500/20 bg-red-50 border border-red-200"
+                      }`}>
+                        <span className={`font-orbitron font-bold flex-shrink-0 ${examAnswers[i] === eq.correct ? "dark:text-green-400 text-green-600" : "dark:text-red-400 text-red-600"}`}>
+                          {examAnswers[i] === eq.correct ? "✓" : "✗"}
+                        </span>
+                        <div>
+                          <p className="dark:text-gray-200 text-gray-700 mb-0.5">{eq.q}</p>
+                          {examAnswers[i] !== eq.correct && (
+                            <p className="dark:text-green-400 text-green-700">Correct: {eq.opts[eq.correct]}</p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <button onClick={() => setPhase("active")}
+                    className="px-8 py-3 rounded-xl font-orbitron text-sm font-bold dark:text-cyan-400 dark:border dark:border-cyan-400/35 dark:bg-cyan-400/10 dark:hover:bg-cyan-400/18 border border-blue-300 text-blue-600 bg-blue-50 transition-all active:scale-95">
+                    TRY AGAIN
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -2386,11 +2777,11 @@ function AdminDashboard({ setPage }: { setPage: (p: Page) => void }) {
             </div>
             <ResponsiveContainer width="100%" height={140}>
               <BarChart data={quizScores}>
-                <CartesianGrid strokeDasharray="3 3" stroke="rgba(128,128,180,.07)" />
-                <XAxis dataKey="name" tick={{ fill: "#6b7280", fontSize: 10 }} axisLine={false} tickLine={false} />
-                <YAxis tick={{ fill: "#6b7280", fontSize: 10 }} axisLine={false} tickLine={false} />
-                <Tooltip contentStyle={{ background: "#0d0d1a", border: "1px solid rgba(0,229,255,.2)", fontSize: 11, borderRadius: 8 }} />
-                <Bar dataKey="score" fill="#00e5ff" radius={[3, 3, 0, 0]} opacity={0.85} />
+                <CartesianGrid key="grid" strokeDasharray="3 3" stroke="rgba(128,128,180,.07)" />
+                <XAxis key="xaxis" dataKey="name" tick={{ fill: "#6b7280", fontSize: 10 }} axisLine={false} tickLine={false} />
+                <YAxis key="yaxis" tick={{ fill: "#6b7280", fontSize: 10 }} axisLine={false} tickLine={false} />
+                <Tooltip key="tooltip" contentStyle={{ background: "#0d0d1a", border: "1px solid rgba(0,229,255,.2)", fontSize: 11, borderRadius: 8 }} />
+                <Bar key="bar" dataKey="score" fill="#00e5ff" radius={[3, 3, 0, 0]} opacity={0.85} />
               </BarChart>
             </ResponsiveContainer>
 
@@ -2456,8 +2847,8 @@ function AdminDashboard({ setPage }: { setPage: (p: Page) => void }) {
               </div>
               <ResponsiveContainer width="100%" height={65}>
                 <LineChart data={blockchainTrend}>
-                  <Line type="monotone" dataKey="v" stroke="#00e5ff" strokeWidth={2} dot={false} />
-                  <Tooltip contentStyle={{ background: "#0d0d1a", border: "none", fontSize: 10, borderRadius: 6 }} />
+                  <Line key="line" type="monotone" dataKey="v" stroke="#00e5ff" strokeWidth={2} dot={false} />
+                  <Tooltip key="tooltip" contentStyle={{ background: "#0d0d1a", border: "none", fontSize: 10, borderRadius: 6 }} />
                 </LineChart>
               </ResponsiveContainer>
             </div>
@@ -2535,7 +2926,6 @@ function PomodoroPage() {
   const [subtopic, setSubtopic] = useState("");
   const [records,  setRecords]  = useState<PomodoroRecord[]>([]);
   const [showSettings, setShowSettings] = useState(false);
-  const [recentBadge, setRecentBadge] = useState<BadgeTier | null>(null);
 
   // Keep fresh state accessible inside interval
   const ref = useRef({ mode, workDur, shortBreak, subject, subtopic, cyclePos });
@@ -2551,18 +2941,10 @@ function PomodoroPage() {
           const { mode, workDur, shortBreak, subject, subtopic, cyclePos } = ref.current;
           setRunning(false);
           if (mode === "work") {
-            setRecords(prev => {
-              const nextCount = prev.length + 1;
-              const newRecord = {
-                id: genId(), subject: subject || "Unnamed", subtopic: subtopic || "—",
-                completedAt: Date.now(), durationMins: workDur, sessionNum: nextCount,
-              };
-              const badge = BADGE_TIERS.find(b => b.count === nextCount);
-              if (badge) {
-                setRecentBadge(badge);
-              }
-              return [...prev, newRecord];
-            });
+            setRecords(prev => [...prev, {
+              id: genId(), subject: subject || "Unnamed", subtopic: subtopic || "—",
+              completedAt: Date.now(), durationMins: workDur, sessionNum: prev.length + 1,
+            }]);
             const nextCycle = (cyclePos + 1) % 4;
             setCyclePos(nextCycle);
             if (nextCycle === 0) { setMode("long");  setSecs(15 * 60); }
@@ -2609,15 +2991,6 @@ function PomodoroPage() {
   const modeLabel  = mode === "work" ? "FOCUS" : mode === "short" ? "SHORT BREAK" : "LONG BREAK";
   const modeColor  = mode === "work" ? "#00e5ff" : mode === "short" ? "#4ade80" : "#c084fc";
   const modeDark   = mode === "work" ? "dark:text-cyan-400 text-blue-600" : mode === "short" ? "dark:text-green-400 text-green-600" : "dark:text-purple-400 text-purple-600";
-
-  const earnedBadges = BADGE_TIERS.filter(b => records.length >= b.count);
-  const nextBadge = BADGE_TIERS.find(b => records.length < b.count);
-
-  useEffect(() => {
-    if (!recentBadge) return;
-    const timer = window.setTimeout(() => setRecentBadge(null), 4200);
-    return () => window.clearTimeout(timer);
-  }, [recentBadge]);
 
   return (
     <div className="pt-16 min-h-screen dark:bg-[#050508] bg-[#f8faff]">
@@ -2765,57 +3138,6 @@ function PomodoroPage() {
               ))}
             </div>
 
-            {/* Badges panel */}
-            <div className="space-y-4">
-              {recentBadge && (
-                <div className="card p-4 border border-cyan-200/80 dark:border-cyan-400/20 bg-cyan-50/80 dark:bg-cyan-500/10">
-                  <div className="flex items-start gap-3">
-                    <div className="grid place-items-center w-12 h-12 rounded-2xl bg-white dark:bg-black/20 ring-1 ring-cyan-200/80 dark:ring-cyan-500/20 text-cyan-500">
-                      <recentBadge.icon size={20} />
-                    </div>
-                    <div>
-                      <p className="text-[11px] uppercase tracking-[0.35em] font-semibold text-cyan-600 dark:text-cyan-300 mb-1">Badge Earned</p>
-                      <h3 className="font-semibold text-sm dark:text-white text-gray-900">{recentBadge.title}</h3>
-                      <p className="text-xs dark:text-gray-400 text-gray-500 mt-1">{recentBadge.description}</p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <div className="card p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                  <div>
-                    <p className="text-xs dark:text-gray-400 text-gray-500 font-semibold uppercase tracking-wider">Completion Badges</p>
-                    <p className="text-[11px] dark:text-gray-500 text-gray-400 mt-1">Earn badges as you complete study sessions.</p>
-                  </div>
-                  <div className="text-xs font-mono-jb dark:text-white text-gray-900">{earnedBadges.length} unlocked</div>
-                </div>
-                <div className="flex flex-wrap gap-2 mb-3">
-                  {earnedBadges.length === 0 ? (
-                    <div className="rounded-2xl border border-dashed border-gray-300 dark:border-gray-700 bg-gray-50 dark:bg-white/5 p-3 text-xs text-gray-500 dark:text-gray-400">Complete your first session to unlock a badge.</div>
-                  ) : earnedBadges.map(badge => {
-                    const Icon = badge.icon;
-                    return (
-                      <div key={badge.count} className="inline-flex items-center gap-2 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-900 px-3 py-2 shadow-sm">
-                        <span className={`inline-flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br ${badge.accent} text-white`}>
-                          <Icon size={14} />
-                        </span>
-                        <div>
-                          <p className="text-sm font-medium dark:text-white text-gray-900">{badge.title}</p>
-                          <p className="text-[11px] dark:text-gray-400 text-gray-500">{badge.description}</p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                {nextBadge && (
-                  <div className="rounded-2xl bg-blue-50 dark:bg-white/5 p-3 text-xs text-gray-700 dark:text-gray-300 border border-blue-100 dark:border-white/10">
-                    Next badge: <span className="font-semibold dark:text-white text-gray-900">{nextBadge.title}</span> at <span className="font-mono-jb">{nextBadge.count}</span> sessions.
-                  </div>
-                )}
-              </div>
-            </div>
-
             {/* Session progress chart */}
             <div className="card p-4">
               <p className="text-xs dark:text-gray-400 text-gray-500 font-semibold uppercase tracking-wider mb-4">Session Progress</p>
@@ -2829,15 +3151,16 @@ function PomodoroPage() {
               ) : (
                 <ResponsiveContainer width="100%" height={160}>
                   <BarChart data={chartData} barSize={records.length > 10 ? 8 : 18} margin={{ top: 4, right: 4, left: -24, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.04)" vertical={false} />
-                    <XAxis dataKey="name" tick={{ fontSize: 9, fill: "#6b7280", fontFamily: "JetBrains Mono" }} axisLine={false} tickLine={false} />
-                    <YAxis tick={{ fontSize: 9, fill: "#6b7280" }} axisLine={false} tickLine={false} unit="m" />
+                    <CartesianGrid key="grid" strokeDasharray="3 3" stroke="rgba(255,255,255,0.04)" vertical={false} />
+                    <XAxis key="xaxis" dataKey="name" tick={{ fontSize: 9, fill: "#6b7280", fontFamily: "JetBrains Mono" }} axisLine={false} tickLine={false} />
+                    <YAxis key="yaxis" tick={{ fontSize: 9, fill: "#6b7280" }} axisLine={false} tickLine={false} unit="m" />
                     <Tooltip
+                      key="tooltip"
                       contentStyle={{ background: "#0d0d1a", border: "1px solid rgba(0,229,255,0.15)", borderRadius: 12, fontSize: 11, color: "#e2e2f2" }}
                       formatter={(v: number, _: string, entry: { payload: { subject: string } }) => [`${v}m — ${entry.payload.subject}`, "Session"]}
                       cursor={{ fill: "rgba(0,229,255,0.05)" }}
                     />
-                    <Bar dataKey="minutes" radius={[4, 4, 0, 0]}>
+                    <Bar key="bar" dataKey="minutes" radius={[4, 4, 0, 0]}>
                       {chartData.map((entry, i) => {
                         const subIdx = subjectList.findIndex(([s]) => s === entry.subject);
                         return <Cell key={i} fill={POMO_COLORS[Math.max(0, subIdx) % POMO_COLORS.length]} />;
@@ -2909,18 +3232,43 @@ function PomodoroPage() {
 
 // ─── Panic Mode ───────────────────────────────────────────────────────────────
 
+const PANIC_KEY = "nl_panic_v1";
+const PANIC_DONE_KEY = "nl_panic_done_v1";
+
+function loadPanicSaved(): { daysLeft: number; hoursDay: number; weakTopics: string[] } | null {
+  try { const r = localStorage.getItem(PANIC_KEY); return r ? JSON.parse(r) : null; } catch { return null; }
+}
+function loadPanicDone(): Set<number> {
+  try { const r = localStorage.getItem(PANIC_DONE_KEY); return r ? new Set(JSON.parse(r) as number[]) : new Set(); } catch { return new Set(); }
+}
+
 function PanicModePage({ setPage }: { setPage: (p: Page) => void }) {
-  const [step, setStep] = useState(0);
-  const [daysLeft, setDaysLeft] = useState(3);
-  const [hoursDay, setHoursDay] = useState(6);
-  const [weakSel, setWeakSel] = useState<Set<string>>(new Set(["Data Structures", "Algorithms"]));
-  const [prioritySel, setPrioritySel] = useState<Set<string>>(new Set());
+  const saved = loadPanicSaved();
+  const [step, setStep] = useState(() => saved ? 1 : 0);
+  const [daysLeft, setDaysLeft] = useState(() => saved?.daysLeft ?? 3);
+  const [hoursDay, setHoursDay] = useState(() => saved?.hoursDay ?? 6);
+  const [weakSel, setWeakSel] = useState<Set<string>>(() => saved ? new Set(saved.weakTopics) : new Set(["Data Structures", "Algorithms"]));
+  const [doneDays, setDoneDays] = useState<Set<number>>(loadPanicDone);
 
   function toggleWeak(t: string) {
     setWeakSel(prev => { const n = new Set(prev); n.has(t) ? n.delete(t) : n.add(t); return n; });
   }
-  function togglePriority(t: string) {
-    setPrioritySel(prev => { const n = new Set(prev); n.has(t) ? n.delete(t) : n.add(t); return n; });
+  function toggleDoneDay(d: number) {
+    setDoneDays(prev => {
+      const n = new Set(prev);
+      n.has(d) ? n.delete(d) : n.add(d);
+      localStorage.setItem(PANIC_DONE_KEY, JSON.stringify([...n]));
+      return n;
+    });
+  }
+  function clearPanicPlan() {
+    localStorage.removeItem(PANIC_KEY);
+    localStorage.removeItem(PANIC_DONE_KEY);
+    setStep(0);
+    setDaysLeft(3);
+    setHoursDay(6);
+    setWeakSel(new Set(["Data Structures", "Algorithms"]));
+    setDoneDays(new Set());
   }
 
   const urgency = daysLeft <= 1 ? "CRITICAL" : daysLeft <= 3 ? "URGENT" : daysLeft <= 7 ? "HIGH" : "MODERATE";
@@ -3022,7 +3370,12 @@ function PanicModePage({ setPage }: { setPage: (p: Page) => void }) {
             </div>
           )}
 
-          <button onClick={() => setStep(1)} disabled={weakTopics.length === 0}
+          <button onClick={() => {
+            localStorage.setItem(PANIC_KEY, JSON.stringify({ daysLeft, hoursDay, weakTopics }));
+            localStorage.removeItem(PANIC_DONE_KEY);
+            setDoneDays(new Set());
+            setStep(1);
+          }} disabled={weakTopics.length === 0}
             className="w-full py-5 rounded-2xl font-orbitron font-bold text-sm tracking-widest red-glow transition-all flex items-center justify-center gap-3 disabled:opacity-35 disabled:cursor-not-allowed"
             style={{ background: urgencyColor + "18", border: `1.5px solid ${urgencyColor}44`, color: urgencyColor }}>
             <ZapIcon size={18} />GENERATE EMERGENCY PLAN
@@ -3106,37 +3459,57 @@ function PanicModePage({ setPage }: { setPage: (p: Page) => void }) {
 
         {/* Day-by-day schedule */}
         <div className="card p-5 mb-5">
-          <h3 className="text-sm font-semibold dark:text-white text-gray-900 mb-4 flex items-center gap-2">
-            <Calendar size={14} className="dark:text-cyan-400 text-blue-600" />Day-by-Day Schedule
-          </h3>
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-sm font-semibold dark:text-white text-gray-900 flex items-center gap-2">
+              <Calendar size={14} className="dark:text-cyan-400 text-blue-600" />Day-by-Day Schedule
+            </h3>
+            <span className="text-xs dark:text-gray-500 text-gray-400">{doneDays.size}/{dayPlan.length} completed</span>
+          </div>
+          {/* Progress bar */}
+          <div className="h-1.5 rounded-full dark:bg-white/8 bg-gray-100 mb-4 overflow-hidden">
+            <div className="h-full rounded-full transition-all duration-500" style={{ width: `${dayPlan.length > 0 ? (doneDays.size / dayPlan.length) * 100 : 0}%`, background: urgencyColor }} />
+          </div>
           <div className="space-y-3">
-            {dayPlan.map(({ day, tasks }) => (
-              <div key={day} className={`rounded-xl p-4 border transition-all ${
-                day === 1
-                  ? "dark:bg-red-500/8 dark:border-red-500/22 bg-red-50 border-red-200"
-                  : day === daysLeft
+            {dayPlan.map(({ day, tasks }) => {
+              const isDone = doneDays.has(day);
+              return (
+                <div key={day} className={`rounded-xl p-4 border transition-all ${
+                  isDone
+                    ? "dark:bg-green-500/6 dark:border-green-500/20 bg-green-50 border-green-200 opacity-70"
+                    : day === 1
+                    ? "dark:bg-red-500/8 dark:border-red-500/22 bg-red-50 border-red-200"
+                    : day === daysLeft
                     ? "dark:bg-yellow-500/8 dark:border-yellow-500/22 bg-yellow-50 border-yellow-200"
                     : "dark:bg-white/3 dark:border-white/8 border-gray-100"
-              }`}>
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs font-orbitron font-bold dark:text-white text-gray-900">
-                    DAY {day} {day === 1 ? "· START STRONG" : day === daysLeft ? "· FINAL PUSH" : ""}
-                  </p>
-                  <span className="text-[10px] dark:text-gray-500 text-gray-400">{hoursDay}h total</span>
-                </div>
-                <div className="space-y-1">
-                  {tasks.slice(0, 3).map(task => (
-                    <div key={task.topic} className="flex items-center justify-between text-xs">
-                      <span className="dark:text-gray-300 text-gray-600">{task.topic}</span>
-                      <span className="dark:text-gray-500 text-gray-400 flex items-center gap-1.5">
-                        <span className="dark:text-gray-400 text-gray-500">{task.activity}</span>
-                        <span className="font-orbitron font-bold dark:text-white text-gray-800">{task.hrs}h</span>
-                      </span>
+                }`}>
+                  <div className="flex items-center justify-between mb-2">
+                    <p className={`text-xs font-orbitron font-bold ${isDone ? "dark:text-green-400 text-green-600 line-through" : "dark:text-white text-gray-900"}`}>
+                      DAY {day} {isDone ? "· DONE" : day === 1 ? "· START STRONG" : day === daysLeft ? "· FINAL PUSH" : ""}
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] dark:text-gray-500 text-gray-400">{hoursDay}h total</span>
+                      <button onClick={() => toggleDoneDay(day)}
+                        className={`text-[10px] px-2 py-0.5 rounded-full border font-medium transition-all ${
+                          isDone
+                            ? "dark:bg-green-500/15 dark:border-green-500/30 dark:text-green-400 bg-green-100 border-green-300 text-green-700"
+                            : "dark:bg-white/5 dark:border-white/12 dark:text-gray-400 border-gray-200 text-gray-500 hover:dark:border-white/25"
+                        }`}>{isDone ? "✓ Done" : "Mark Done"}</button>
                     </div>
-                  ))}
+                  </div>
+                  <div className="space-y-1">
+                    {tasks.map(task => (
+                      <div key={task.topic} className="flex items-center justify-between text-xs">
+                        <span className={isDone ? "dark:text-gray-500 text-gray-400" : "dark:text-gray-300 text-gray-600"}>{task.topic}</span>
+                        <span className="dark:text-gray-500 text-gray-400 flex items-center gap-1.5">
+                          <span className="dark:text-gray-400 text-gray-500">{task.activity}</span>
+                          <span className="font-orbitron font-bold dark:text-white text-gray-800">{task.hrs}h</span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
 
@@ -3156,17 +3529,17 @@ function PanicModePage({ setPage }: { setPage: (p: Page) => void }) {
         </div>
 
         {/* Actions */}
-        <div className="flex gap-3">
-          <button onClick={() => setStep(0)}
-            className="flex-1 py-3.5 rounded-2xl text-sm dark:text-gray-400 text-gray-500 dark:border dark:border-white/10 border border-gray-200 hover:dark:text-white hover:text-gray-900 transition-all flex items-center justify-center gap-2">
-            <ChevronLeft size={14} />Adjust Plan
-          </button>
+        <div className="flex gap-3 mb-4">
           <button onClick={() => setPage("timetable")}
             className="flex-[2] py-3.5 rounded-2xl text-sm font-semibold transition-all flex items-center justify-center gap-2"
             style={{ background: urgencyColor + "18", border: `1.5px solid ${urgencyColor}44`, color: urgencyColor }}>
             <Calendar size={14} />Build Full Timetable
           </button>
         </div>
+        <button onClick={clearPanicPlan}
+          className="w-full py-3 rounded-2xl text-xs dark:text-red-400/70 text-red-500/70 dark:border dark:border-red-500/15 border border-red-200/50 hover:dark:text-red-400 hover:text-red-600 hover:dark:border-red-500/30 transition-all flex items-center justify-center gap-2">
+          <Trash2 size={12} />Remove Plan &amp; Start Over
+        </button>
       </div>
     </div>
   );
@@ -3257,104 +3630,96 @@ function SubjectCard({
 }
 
 function TimetablePage() {
-  // step 0 = setup, step 1 = edit hours, step 2 = confirmed + revision
-  const [step, setStep] = useState(0);
+  const STORE_KEY = "nl_tt_days_v2";
+  const DONE_KEY  = "nl_tt_done_v2";
+  const META_KEY  = "nl_tt_meta_v2";
 
-  // Step 0 state
+  function loadDays(): ScheduledDay[] {
+    try { const s = localStorage.getItem(STORE_KEY); return s ? JSON.parse(s) : []; } catch { return []; }
+  }
+  function loadDoneSet(): Set<string> {
+    try { const s = localStorage.getItem(DONE_KEY); return s ? new Set<string>(JSON.parse(s)) : new Set(); } catch { return new Set(); }
+  }
+  function loadMeta(): { examDate: string; maxHoursPerDay: number } | null {
+    try { const s = localStorage.getItem(META_KEY); return s ? JSON.parse(s) : null; } catch { return null; }
+  }
+
+  const [step, setStep]   = useState<0 | 1>(() => loadDays().length > 0 ? 1 : 0);
+  const [days, setDays]   = useState<ScheduledDay[]>(loadDays);
+  const [done, setDone]   = useState<Set<string>>(loadDoneSet);
+  const [meta, setMeta]   = useState<{ examDate: string; maxHoursPerDay: number } | null>(loadMeta);
+
   const [subjects, setSubjects] = useState<Subject2[]>([
     { id: genId(), name: "Mathematics", subtopics: [{ id: genId(), name: "Calculus" }, { id: genId(), name: "Linear Algebra" }], colorIdx: 0 },
     { id: genId(), name: "Physics", subtopics: [{ id: genId(), name: "Mechanics" }, { id: genId(), name: "Electrostatics" }], colorIdx: 1 },
   ]);
-  const [maxHours, setMaxHours] = useState(6);
+  const [maxHours,  setMaxHours]  = useState(6);
   const [startDate, setStartDate] = useState(() => new Date().toISOString().slice(0, 10));
-  const [examDate, setExamDate] = useState(() => {
+  const [examDate,  setExamDate]  = useState(() => {
     const d = new Date(); d.setDate(d.getDate() + 30); return d.toISOString().slice(0, 10);
   });
 
-  // Step 1 state
-  const [plan, setPlan] = useState<AllocatedPlan | null>(null);
-
-  // Step 2 state
-  const [revisions, setRevisions] = useState<RevisionEntry[]>([]);
+  const [revisions,  setRevisions]  = useState<RevisionEntry[]>([]);
   const [revSubject, setRevSubject] = useState("");
-  const [revDays, setRevDays] = useState(7);
-  const [completedIds, setCompletedIds] = useState<Set<string>>(new Set());
+  const [revDays,    setRevDays]    = useState(7);
+  const [expanded,   setExpanded]   = useState<Set<number>>(new Set());
 
-  function toggleComplete(stId: string) {
-    setCompletedIds(prev => {
-      const next = new Set(prev);
-      if (next.has(stId)) next.delete(stId); else next.add(stId);
-      return next;
+  function toggleDone(key: string) {
+    setDone(prev => {
+      const n = new Set(prev);
+      n.has(key) ? n.delete(key) : n.add(key);
+      localStorage.setItem(DONE_KEY, JSON.stringify([...n]));
+      return n;
     });
   }
 
-  // ── Step 0 helpers ──
-  function addSubject() {
-    setSubjects(prev => [...prev, {
-      id: genId(),
-      name: "",
-      subtopics: [],
-      colorIdx: prev.length % S_COLORS.length,
-    }]);
-  }
-  function updateSubject(id: string, patch: Partial<Subject2>) {
-    setSubjects(prev => prev.map(s => s.id === id ? { ...s, ...patch } : s));
-  }
-  function deleteSubject(id: string) {
-    setSubjects(prev => prev.filter(s => s.id !== id));
-  }
-  function addSubtopic(sId: string, name: string) {
-    setSubjects(prev => prev.map(s => s.id === sId
-      ? { ...s, subtopics: [...s.subtopics, { id: genId(), name }] }
-      : s
-    ));
-  }
-  function deleteSubtopic(sId: string, stId: string) {
-    setSubjects(prev => prev.map(s => s.id === sId
-      ? { ...s, subtopics: s.subtopics.filter(st => st.id !== stId) }
-      : s
-    ));
+  function toggleExpand(dayNum: number) {
+    setExpanded(prev => { const n = new Set(prev); n.has(dayNum) ? n.delete(dayNum) : n.add(dayNum); return n; });
   }
 
+  function addSubject() { setSubjects(prev => [...prev, { id: genId(), name: "", subtopics: [], colorIdx: prev.length % S_COLORS.length }]); }
+  function updateSubject(id: string, patch: Partial<Subject2>) { setSubjects(prev => prev.map(s => s.id === id ? { ...s, ...patch } : s)); }
+  function deleteSubject(id: string) { setSubjects(prev => prev.filter(s => s.id !== id)); }
+  function addSubtopic(sId: string, name: string) { setSubjects(prev => prev.map(s => s.id === sId ? { ...s, subtopics: [...s.subtopics, { id: genId(), name }] } : s)); }
+  function deleteSubtopic(sId: string, stId: string) { setSubjects(prev => prev.map(s => s.id === sId ? { ...s, subtopics: s.subtopics.filter(st => st.id !== stId) } : s)); }
+
   function canGenerate() {
-    return subjects.length > 0
-      && subjects.some(s => s.name.trim() && s.subtopics.length > 0)
-      && startDate < examDate;
+    return subjects.length > 0 && subjects.some(s => s.name.trim() && s.subtopics.length > 0) && startDate < examDate;
   }
 
   function handleGenerate() {
-    const validSubs = subjects.filter(s => s.name.trim() && s.subtopics.length > 0);
-    const days = daysBetween(startDate, examDate);
-    const totalHours = parseFloat((days * maxHours).toFixed(1));
-    const allocated = initialAllocate(validSubs, totalHours);
-    setPlan({
-      subjects: allocated,
-      totalHours,
-      totalDays: days,
-      maxHoursPerDay: maxHours,
-      startDate,
-      examDate,
-    });
+    const validSubs  = subjects.filter(s => s.name.trim() && s.subtopics.length > 0);
+    const totalHrs   = parseFloat((daysBetween(startDate, examDate) * maxHours).toFixed(1));
+    const allocated  = initialAllocate(validSubs, totalHrs);
+    const scheduled  = generateDayByDaySchedule(allocated, startDate, examDate, maxHours);
+    const m          = { examDate, maxHoursPerDay: maxHours };
+    setDays(scheduled);
+    setMeta(m);
+    setDone(new Set());
+    setExpanded(new Set());
+    localStorage.setItem(STORE_KEY, JSON.stringify(scheduled));
+    localStorage.setItem(META_KEY,  JSON.stringify(m));
+    localStorage.removeItem(DONE_KEY);
     setStep(1);
   }
 
-  // ── Step 1: handle slider change ──
-  function handleHourChange(sId: string, stId: string, val: number) {
-    if (!plan) return;
-    setPlan(adjustHours(plan, sId, stId, val));
+  function clearPlan() {
+    localStorage.removeItem(STORE_KEY);
+    localStorage.removeItem(DONE_KEY);
+    localStorage.removeItem(META_KEY);
+    setDays([]); setDone(new Set()); setMeta(null); setExpanded(new Set()); setStep(0);
   }
 
-  // ── Step 2: revision helpers ──
   function addRevision() {
     if (!revSubject.trim()) return;
     setRevisions(prev => [...prev, { id: genId(), subject: revSubject.trim(), daysLeft: revDays }]);
-    setRevSubject("");
-    setRevDays(7);
+    setRevSubject(""); setRevDays(7);
   }
 
-  const totalAllocatedHours = plan
-    ? plan.subjects.reduce((a, s) => a + s.subtopics.reduce((b, st) => b + st.hours, 0), 0)
-    : 0;
+  const completedCount = days.filter(d => done.has(`day_${d.dayNum}`)).length;
+  const todayStr       = new Date().toISOString().slice(0, 10);
+  const todayDay       = days.find(d => d.date === todayStr);
+  const daysRemaining  = meta ? Math.max(0, daysBetween(todayStr, meta.examDate) - 1) : 0;
 
   return (
     <div className="pt-16 min-h-screen dark:bg-[#050508] bg-[#f8faff]">
@@ -3370,34 +3735,32 @@ function TimetablePage() {
               <h1 className="font-orbitron text-lg dark:text-white text-gray-900 tracking-wide">STUDY PLANNER</h1>
             </div>
             <p className="text-xs dark:text-gray-500 text-gray-400 ml-11">
-              {step === 0 && "Define your subjects and exam window"}
-              {step === 1 && "Fine-tune your hour allocation per subtopic"}
-              {step === 2 && "Your confirmed plan + revision tracker"}
+              {step === 0 ? "Define your subjects and exam window" : `Day-by-day plan · ${completedCount}/${days.length} days complete · Saved automatically`}
             </p>
           </div>
-          <StepDots step={step} total={3} />
+          <div className="flex items-center gap-3">
+            {step === 1 && (
+              <button onClick={clearPlan} className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs dark:bg-red-500/10 dark:border dark:border-red-500/20 dark:text-red-400 bg-red-50 border border-red-200 text-red-600 hover:dark:bg-red-500/18 hover:bg-red-100 transition-all">
+                <Trash2 size={11} />Remove Plan
+              </button>
+            )}
+            <StepDots step={step} total={2} />
+          </div>
         </div>
 
         {/* ── STEP 0: Setup ── */}
         {step === 0 && (
           <div className="space-y-6">
-            {/* Subjects */}
             <div>
               <div className="flex items-center justify-between mb-3">
                 <h2 className="text-sm font-semibold dark:text-white text-gray-900">Your Subjects</h2>
-                <button
-                  onClick={addSubject}
-                  className="flex items-center gap-1.5 text-xs dark:text-cyan-400 text-blue-600 dark:hover:text-cyan-300 hover:text-blue-700 transition-colors"
-                >
+                <button onClick={addSubject} className="flex items-center gap-1.5 text-xs dark:text-cyan-400 text-blue-600 hover:opacity-80 transition-opacity">
                   <Plus size={13} />Add Subject
                 </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {subjects.map(sub => (
-                  <SubjectCard
-                    key={sub.id}
-                    sub={sub}
-                    colorIdx={sub.colorIdx}
+                  <SubjectCard key={sub.id} sub={sub} colorIdx={sub.colorIdx}
                     onRename={name => updateSubject(sub.id, { name })}
                     onDelete={() => deleteSubject(sub.id)}
                     onAddSubtopic={name => addSubtopic(sub.id, name)}
@@ -3405,51 +3768,31 @@ function TimetablePage() {
                   />
                 ))}
                 {subjects.length === 0 && (
-                  <button
-                    onClick={addSubject}
-                    className="col-span-2 rounded-2xl border-2 border-dashed dark:border-white/10 border-gray-200 py-10 text-center dark:text-gray-600 text-gray-400 text-sm hover:dark:border-cyan-400/30 hover:dark:text-cyan-400 hover:border-blue-300 hover:text-blue-500 transition-all"
-                  >
+                  <button onClick={addSubject} className="col-span-2 rounded-2xl border-2 border-dashed dark:border-white/10 border-gray-200 py-10 text-center dark:text-gray-600 text-gray-400 text-sm hover:dark:border-cyan-400/30 hover:dark:text-cyan-400 transition-all">
                     <Plus size={20} className="mx-auto mb-2" />Add your first subject
                   </button>
                 )}
               </div>
             </div>
 
-            {/* Study parameters */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="card p-4 col-span-1">
+              <div className="card p-4">
                 <label className="text-xs dark:text-gray-400 text-gray-500 font-medium mb-3 block">
-                  Max Hours / Day
-                  <span className="font-orbitron font-bold dark:text-cyan-400 text-blue-600 ml-2">{maxHours}h</span>
+                  Max Hours / Day <span className="font-orbitron font-bold dark:text-cyan-400 text-blue-600 ml-1">{maxHours}h</span>
                 </label>
-                <input
-                  type="range" min={1} max={12} step={0.5} value={maxHours}
-                  onChange={e => setMaxHours(Number(e.target.value))}
-                  className="w-full h-1.5 rounded-full appearance-none cursor-pointer"
-                  style={{ accentColor: "#00e5ff" }}
-                />
-                <div className="flex justify-between text-[10px] dark:text-gray-600 text-gray-400 mt-1.5">
-                  <span>1h</span><span>6h</span><span>12h</span>
-                </div>
+                <input type="range" min={1} max={12} step={0.5} value={maxHours} onChange={e => setMaxHours(Number(e.target.value))}
+                  className="w-full h-1.5 rounded-full appearance-none cursor-pointer" style={{ accentColor: "#00e5ff" }} />
+                <div className="flex justify-between text-[10px] dark:text-gray-600 text-gray-400 mt-1.5"><span>1h</span><span>6h</span><span>12h</span></div>
               </div>
-
               <div className="card p-4">
                 <label className="text-xs dark:text-gray-400 text-gray-500 font-medium mb-2 block">Start Date</label>
-                <input
-                  type="date" value={startDate}
-                  onChange={e => setStartDate(e.target.value)}
-                  className="w-full dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all dark:[color-scheme:dark]"
-                />
+                <input type="date" value={startDate} onChange={e => setStartDate(e.target.value)}
+                  className="w-full dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all dark:[color-scheme:dark]" />
               </div>
-
               <div className="card p-4">
                 <label className="text-xs dark:text-gray-400 text-gray-500 font-medium mb-2 block">Exam Date</label>
-                <input
-                  type="date" value={examDate}
-                  onChange={e => setExamDate(e.target.value)}
-                  min={startDate}
-                  className="w-full dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all dark:[color-scheme:dark]"
-                />
+                <input type="date" value={examDate} min={startDate} onChange={e => setExamDate(e.target.value)}
+                  className="w-full dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all dark:[color-scheme:dark]" />
               </div>
             </div>
 
@@ -3457,247 +3800,202 @@ function TimetablePage() {
               <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl dark:bg-cyan-400/8 dark:border dark:border-cyan-400/15 bg-blue-50 border border-blue-100">
                 <Calendar size={12} className="dark:text-cyan-400 text-blue-600 flex-shrink-0" />
                 <span className="text-xs dark:text-gray-400 text-gray-500">
-                  <span className="dark:text-cyan-300 text-blue-700 font-medium">{daysBetween(startDate, examDate)} days</span> to study ·{" "}
-                  <span className="dark:text-cyan-300 text-blue-700 font-medium">{(daysBetween(startDate, examDate) * maxHours).toFixed(0)} total hours</span> to allocate
+                  <span className="dark:text-cyan-300 text-blue-700 font-medium">{daysBetween(startDate, examDate)} days</span> · <span className="dark:text-cyan-300 text-blue-700 font-medium">{maxHours}h/day</span> · AI generates specific daily goals
                 </span>
               </div>
             )}
 
-            <button
-              onClick={handleGenerate}
-              disabled={!canGenerate()}
-              className="w-full py-4 rounded-2xl font-semibold text-sm transition-all flex items-center justify-center gap-2.5 cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/20 dark:to-blue-600/20 dark:border dark:border-cyan-400/30 dark:text-cyan-400 dark:hover:from-cyan-500/28 dark:hover:to-blue-600/28 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-35 disabled:cursor-not-allowed"
-            >
-              <Sparkles size={15} />Generate Timetable
+            <button onClick={handleGenerate} disabled={!canGenerate()}
+              className="w-full py-4 rounded-2xl font-semibold text-sm transition-all flex items-center justify-center gap-2.5 cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/20 dark:to-blue-600/20 dark:border dark:border-cyan-400/30 dark:text-cyan-400 dark:hover:from-cyan-500/28 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-35 disabled:cursor-not-allowed">
+              <Sparkles size={15} />Generate Day-by-Day Timetable
             </button>
           </div>
         )}
 
-        {/* ── STEP 1: Edit Hours ── */}
-        {step === 1 && plan && (
+        {/* ── STEP 1: Day-by-Day Schedule ── */}
+        {step === 1 && days.length > 0 && (
           <div className="space-y-6">
-            {/* Summary bar */}
-            <div className="card p-4 flex items-center justify-between flex-wrap gap-3">
-              <div className="flex items-center gap-5">
-                <div>
-                  <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider mb-0.5">Total Hours</p>
-                  <p className="font-orbitron font-bold text-lg dark:text-cyan-400 text-blue-600">{fmtH(plan.totalHours)}</p>
+
+            {/* Summary stats */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {[
+                { l: "Total Days",  v: days.length.toString(),                    c: "cyan"   },
+                { l: "Completed",   v: completedCount.toString(),                  c: "green"  },
+                { l: "Remaining",   v: (days.length - completedCount).toString(),  c: "red"    },
+                { l: "Exam In",     v: `${daysRemaining}d`,                        c: "yellow" },
+              ].map(s => (
+                <div key={s.l} className="card p-3.5 text-center">
+                  <p className={`font-orbitron font-bold text-xl mb-0.5 ${
+                    s.c === "cyan" ? "dark:text-cyan-400 text-blue-600" :
+                    s.c === "green" ? "dark:text-green-400 text-green-600" :
+                    s.c === "red" ? "dark:text-red-400 text-red-500" :
+                    "dark:text-yellow-400 text-yellow-600"
+                  }`}>{s.v}</p>
+                  <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider">{s.l}</p>
                 </div>
-                <div>
-                  <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider mb-0.5">Study Days</p>
-                  <p className="font-orbitron font-bold text-lg dark:text-white text-gray-900">{plan.totalDays}d</p>
-                </div>
-                <div>
-                  <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider mb-0.5">Max / Day</p>
-                  <p className="font-orbitron font-bold text-lg dark:text-white text-gray-900">{plan.maxHoursPerDay}h</p>
-                </div>
+              ))}
+            </div>
+
+            {/* Overall progress */}
+            <div className="card p-4">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs dark:text-gray-400 text-gray-500 font-medium">Overall Progress</span>
+                <span className="font-orbitron text-xs font-bold dark:text-cyan-400 text-blue-600">{Math.round((completedCount / Math.max(1, days.length)) * 100)}%</span>
               </div>
-              <div className="text-xs dark:text-gray-500 text-gray-400">
-                Allocated: <span className="dark:text-cyan-300 text-blue-600 font-medium">{fmtH(totalAllocatedHours)}</span>{" / "}{fmtH(plan.totalHours)}
+              <div className="h-2 rounded-full dark:bg-white/6 bg-gray-200 overflow-hidden">
+                <div className="h-full rounded-full transition-all duration-700" style={{ width: `${(completedCount / Math.max(1, days.length)) * 100}%`, background: "linear-gradient(90deg,#00e5ff,#3b82f6)" }} />
               </div>
             </div>
 
-            <p className="text-xs dark:text-gray-500 text-gray-400">
-              Drag sliders to reassign hours. Total stays locked at <strong className="dark:text-white text-gray-900">{fmtH(plan.totalHours)}</strong> — other subtopics adjust proportionally.
-            </p>
-
-            {/* Subtopic sliders */}
-            <div className="space-y-4">
-              {plan.subjects.map(sub => {
-                const c = S_COLORS[sub.colorIdx % S_COLORS.length];
-                const subTotal = sub.subtopics.reduce((a, st) => a + st.hours, 0);
-                return (
-                  <div key={sub.id} className={`rounded-2xl border p-5 ${c.bg} ${c.border}`}>
-                    <div className="flex items-center justify-between mb-4">
-                      <div className="flex items-center gap-2">
-                        <div className={`w-2.5 h-2.5 rounded-full ${c.dot}`} />
-                        <span className={`font-semibold text-sm ${c.text}`}>{sub.name}</span>
-                      </div>
-                      <span className={`font-orbitron text-xs font-bold ${c.text}`}>{fmtH(subTotal)}</span>
-                    </div>
-                    <div className="space-y-4">
-                      {sub.subtopics.map(st => (
-                        <div key={st.id}>
-                          <div className="flex items-center justify-between mb-1.5">
-                            <span className="text-xs dark:text-gray-300 text-gray-600">{st.name}</span>
-                            <span className="text-xs font-orbitron font-bold dark:text-white text-gray-800">{fmtH(st.hours)}</span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0.5} max={Math.max(plan.totalHours * 0.6, st.hours + 1)} step={0.5}
-                            value={st.hours}
-                            onChange={e => handleHourChange(sub.id, st.id, Number(e.target.value))}
-                            className="w-full h-1.5 rounded-full appearance-none cursor-pointer"
-                            style={{ accentColor: c.accent }}
-                          />
-                          <div className="mt-1 h-1.5 rounded-full dark:bg-white/5 bg-gray-200 overflow-hidden">
-                            <div
-                              className="h-full rounded-full transition-all duration-300"
-                              style={{ width: `${Math.min(100, (st.hours / plan.totalHours) * 100)}%`, background: c.accent }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+            {/* Today's focus — highlighted */}
+            {todayDay && (
+              <div className={`rounded-2xl p-5 border-2 transition-all ${done.has(`day_${todayDay.dayNum}`) ? "dark:border-green-500/35 border-green-300 dark:bg-green-500/6 bg-green-50" : "dark:border-cyan-400/40 border-blue-300 dark:bg-cyan-400/6 bg-blue-50 cyber-glow"}`}>
+                <div className="flex items-center justify-between mb-4">
+                  <div>
+                    <p className="text-xs font-orbitron font-bold dark:text-cyan-400 text-blue-600 tracking-widest">TODAY — DAY {todayDay.dayNum}</p>
+                    <p className="text-[10px] dark:text-gray-400 text-gray-500 mt-0.5">{todayDay.date} · {fmtH(todayDay.totalHours)} of focused study</p>
                   </div>
-                );
-              })}
-            </div>
+                  <button onClick={() => toggleDone(`day_${todayDay.dayNum}`)}
+                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${
+                      done.has(`day_${todayDay.dayNum}`)
+                        ? "dark:bg-green-500/20 dark:text-green-400 dark:border dark:border-green-500/35 bg-green-100 text-green-700 border border-green-300"
+                        : "dark:bg-cyan-400/15 dark:text-cyan-400 dark:border dark:border-cyan-400/30 bg-blue-100 text-blue-700 border border-blue-200 hover:dark:bg-cyan-400/25 hover:bg-blue-200"
+                    }`}>
+                    {done.has(`day_${todayDay.dayNum}`) ? <><CheckCircle2 size={12} />Done!</> : <><Target size={12} />Mark Complete</>}
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {todayDay.tasks.map((task, ti) => {
+                    const c = S_COLORS[task.colorIdx % S_COLORS.length];
+                    return (
+                      <div key={ti} className={`flex items-center justify-between p-3 rounded-xl border ${c.bg} ${c.border}`}>
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className={`w-2 h-2 rounded-full flex-shrink-0 ${c.dot}`} />
+                          <span className={`text-xs font-semibold flex-shrink-0 ${c.text}`}>{task.subjectName}</span>
+                          <span className="text-xs dark:text-gray-400 text-gray-500 flex-shrink-0">›</span>
+                          <span className="text-xs dark:text-gray-300 text-gray-600 truncate">{task.subtopicName}</span>
+                        </div>
+                        <span className={`font-orbitron text-xs font-bold flex-shrink-0 ml-2 ${c.text}`}>{fmtH(task.hours)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
-            <div className="flex gap-3">
-              <button
-                onClick={() => setStep(0)}
-                className="flex-1 py-3.5 rounded-2xl text-sm dark:text-gray-400 text-gray-500 dark:border dark:border-white/10 border border-gray-200 hover:dark:text-white hover:text-gray-900 transition-all"
-              >
-                ← Back
-              </button>
-              <button
-                onClick={() => setStep(2)}
-                className="flex-[2] py-3.5 rounded-2xl font-semibold text-sm cyber-glow dark:bg-gradient-to-r dark:from-cyan-500/20 dark:to-blue-600/20 dark:border dark:border-cyan-400/30 dark:text-cyan-400 bg-blue-600 text-white hover:bg-blue-700 dark:hover:from-cyan-500/28 transition-all flex items-center justify-center gap-2"
-              >
-                <CheckCircle2 size={15} />Confirm Timetable
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ── STEP 2: Confirmed + Revision ── */}
-        {step === 2 && plan && (
-          <div className="space-y-8">
-            {/* Confirmed plan summary */}
+            {/* All days */}
             <div>
-              <div className="flex items-center gap-2 mb-4">
-                <CheckCircle2 size={16} className="dark:text-cyan-400 text-blue-600" />
-                <h2 className="text-sm font-semibold dark:text-white text-gray-900">Confirmed Study Plan</h2>
-                <button
-                  onClick={() => setStep(1)}
-                  className="ml-auto text-xs dark:text-gray-500 text-gray-400 hover:dark:text-white hover:text-gray-700 transition-colors"
-                >Edit hours</button>
-              </div>
-
-              {/* Stats pills */}
-              <div className="grid grid-cols-3 gap-3 mb-5">
-                {[
-                  { label: "Total Hours", val: fmtH(plan.totalHours), accent: "cyan" },
-                  { label: "Study Days",  val: `${plan.totalDays}d`,   accent: "white" },
-                  { label: "Max / Day",   val: `${plan.maxHoursPerDay}h`, accent: "white" },
-                ].map(s => (
-                  <div key={s.label} className="card p-3.5 text-center">
-                    <p className={`font-orbitron font-bold text-xl mb-0.5 ${s.accent === "cyan" ? "dark:text-cyan-400 text-blue-600" : "dark:text-white text-gray-900"}`}>{s.val}</p>
-                    <p className="text-[10px] dark:text-gray-500 text-gray-400 uppercase tracking-wider">{s.label}</p>
-                  </div>
-                ))}
-              </div>
-
-              {/* Subtopic breakdown */}
-              <div className="space-y-3">
-                {plan.subjects.map(sub => {
-                  const c = S_COLORS[sub.colorIdx % S_COLORS.length];
-                  const subTotal = sub.subtopics.reduce((a, st) => a + st.hours, 0);
-                  const subPct = Math.round((subTotal / plan.totalHours) * 100);
-                  const doneCount = sub.subtopics.filter(st => completedIds.has(st.id)).length;
-                  const allDone = doneCount === sub.subtopics.length && sub.subtopics.length > 0;
+              <h2 className="text-sm font-semibold dark:text-white text-gray-900 mb-3 flex items-center gap-2">
+                <Calendar size={14} className="dark:text-cyan-400 text-blue-600" />Full Schedule
+                <span className="text-xs dark:text-gray-500 text-gray-400 font-normal ml-1">— tap a day to expand / mark complete</span>
+              </h2>
+              <div className="space-y-2">
+                {days.map(day => {
+                  const isDone    = done.has(`day_${day.dayNum}`);
+                  const isToday   = day.date === todayStr;
+                  const isOpen    = expanded.has(day.dayNum);
+                  const isPast    = day.date < todayStr && !isDone;
                   return (
-                    <div key={sub.id} className={`card p-4 transition-all ${allDone ? "dark:border-green-500/20 border-green-200" : ""}`}>
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="flex items-center gap-2">
-                          <div className={`w-2 h-2 rounded-full ${allDone ? "bg-green-400" : c.dot}`} />
-                          <span className={`text-sm font-semibold ${allDone ? "dark:text-green-300 text-green-700" : c.text}`}>{sub.name}</span>
-                          {allDone && <CheckCircle2 size={13} className="dark:text-green-400 text-green-600" />}
+                    <div key={day.dayNum} className={`rounded-2xl border transition-all overflow-hidden ${
+                      isDone   ? "dark:border-green-500/22 dark:bg-green-500/4 border-green-200 bg-green-50/40" :
+                      isToday  ? "dark:border-cyan-400/30 dark:bg-cyan-400/5 border-blue-200 bg-blue-50/40" :
+                      isPast   ? "dark:border-red-500/18 dark:bg-red-500/4 border-red-100 bg-red-50/30" :
+                      "dark:border-white/7 border-gray-100 dark:bg-white/2 bg-white"
+                    }`}>
+                      {/* Day header — click to expand */}
+                      <button onClick={() => toggleExpand(day.dayNum)} className="w-full flex items-center gap-3 p-4 text-left">
+                        <div className={`w-8 h-8 rounded-xl flex items-center justify-center flex-shrink-0 transition-all ${
+                          isDone  ? "dark:bg-green-500/22 bg-green-100" :
+                          isToday ? "dark:bg-cyan-400/20 bg-blue-100" :
+                          isPast  ? "dark:bg-red-500/15 bg-red-50" :
+                          "dark:bg-white/6 bg-gray-100"
+                        }`}>
+                          {isDone
+                            ? <CheckCircle2 size={15} className="dark:text-green-400 text-green-600" />
+                            : isPast
+                              ? <AlertCircle size={14} className="dark:text-red-400 text-red-500" />
+                              : <span className="font-orbitron text-[11px] font-bold dark:text-gray-300 text-gray-600">{day.dayNum}</span>
+                          }
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs dark:text-gray-500 text-gray-400">{doneCount}/{sub.subtopics.length} done</span>
-                          <span className={`font-orbitron text-sm font-bold ${c.text}`}>{fmtH(subTotal)}</span>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className={`text-xs font-bold font-orbitron ${
+                              isToday ? "dark:text-cyan-400 text-blue-600" :
+                              isDone  ? "dark:text-green-400 text-green-600" :
+                              isPast  ? "dark:text-red-400 text-red-500" :
+                              "dark:text-white text-gray-900"
+                            }`}>
+                              DAY {day.dayNum}
+                              {isToday ? " · TODAY" : isDone ? " · DONE" : isPast ? " · MISSED" : ""}
+                            </p>
+                            <p className="text-[10px] dark:text-gray-500 text-gray-400">{day.date}</p>
+                          </div>
+                          <p className="text-[10px] dark:text-gray-500 text-gray-400 mt-0.5 truncate">
+                            {day.tasks.map(t => t.subtopicName).join(" · ")}
+                          </p>
                         </div>
-                      </div>
-                      {/* Completion progress bar */}
-                      <div className="h-1.5 rounded-full dark:bg-white/6 bg-gray-100 overflow-hidden mb-3">
-                        <div className="h-full rounded-full transition-all duration-500"
-                          style={{ width: `${sub.subtopics.length > 0 ? (doneCount / sub.subtopics.length) * 100 : 0}%`, background: allDone ? "#4ade80" : c.accent }} />
-                      </div>
-                      {/* Subtopics list with completion toggles */}
-                      <div className="space-y-1.5">
-                        {sub.subtopics.map(st => {
-                          const done = completedIds.has(st.id);
-                          return (
-                            <div key={st.id}
-                              className={`flex items-center justify-between text-xs rounded-xl px-3 py-2 cursor-pointer transition-all select-none ${
-                                done
-                                  ? "dark:bg-green-500/10 dark:border dark:border-green-500/20 bg-green-50 border border-green-200"
-                                  : "dark:bg-white/3 bg-gray-50 dark:hover:bg-white/6 hover:bg-gray-100"
-                              }`}
-                              onClick={() => toggleComplete(st.id)}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <div className={`w-4 h-4 rounded-full flex items-center justify-center flex-shrink-0 border transition-all ${
-                                  done
-                                    ? "bg-green-400 border-green-400"
-                                    : "dark:border-white/20 border-gray-300"
-                                }`}>
-                                  {done && <CheckCircle2 size={10} className="text-white" />}
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                          <span className="font-orbitron text-[10px] font-bold dark:text-gray-500 text-gray-400">{fmtH(day.totalHours)}</span>
+                          <ChevronDown size={12} className={`dark:text-gray-600 text-gray-400 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} />
+                        </div>
+                      </button>
+
+                      {/* Expanded tasks */}
+                      {isOpen && (
+                        <div className="px-4 pb-4 space-y-1.5 border-t dark:border-white/5 border-gray-100 pt-3">
+                          {day.tasks.map((task, ti) => {
+                            const c = S_COLORS[task.colorIdx % S_COLORS.length];
+                            return (
+                              <div key={ti} className={`flex items-center justify-between px-3 py-2.5 rounded-xl border text-xs ${isDone ? "opacity-50" : ""} ${c.bg} ${c.border}`}>
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${c.dot}`} />
+                                  <span className={`font-semibold flex-shrink-0 ${c.text}`}>{task.subjectName}</span>
+                                  <span className="dark:text-gray-400 text-gray-500 truncate">— {task.subtopicName}</span>
                                 </div>
-                                <span className={`truncate transition-all ${done ? "line-through dark:text-gray-500 text-gray-400" : "dark:text-gray-300 text-gray-600"}`}>
-                                  {st.name}
-                                </span>
+                                <span className={`font-orbitron font-bold flex-shrink-0 ml-2 ${c.text}`}>{fmtH(task.hours)}</span>
                               </div>
-                              <span className={`font-mono-jb ml-2 flex-shrink-0 transition-all ${done ? "dark:text-gray-600 text-gray-300 line-through" : "dark:text-gray-300 text-gray-600"}`}>
-                                {fmtH(st.hours)}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
+                            );
+                          })}
+                          <button onClick={() => toggleDone(`day_${day.dayNum}`)}
+                            className={`w-full mt-1 py-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-1.5 ${
+                              isDone
+                                ? "dark:bg-green-500/12 dark:border dark:border-green-500/22 dark:text-green-400 bg-green-50 border border-green-200 text-green-600"
+                                : "dark:bg-white/5 dark:border dark:border-white/10 dark:text-gray-300 bg-gray-50 border border-gray-200 text-gray-700 hover:dark:bg-cyan-400/10 hover:dark:border-cyan-400/20 hover:dark:text-cyan-400 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-600"
+                            }`}>
+                            {isDone ? <><X size={11} />Unmark</> : <><CheckCircle2 size={11} />Mark Day Complete</>}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            {/* Revision block */}
+            {/* Revision Urgency Tracker */}
             <div>
               <div className="flex items-center gap-2 mb-4">
                 <Zap size={15} className="dark:text-red-400 text-red-500" />
                 <h2 className="text-sm font-semibold dark:text-white text-gray-900">Revision Urgency Tracker</h2>
               </div>
-
-              {/* Add revision entry */}
               <div className="card p-4 mb-4">
-                <p className="text-xs dark:text-gray-400 text-gray-500 mb-3">Enter a subject and how many days until your exam to get a personalised revision recommendation.</p>
+                <p className="text-xs dark:text-gray-400 text-gray-500 mb-3">Add a subject to get a revision intensity recommendation.</p>
                 <div className="flex gap-2 mb-3">
-                  <input
-                    value={revSubject}
-                    onChange={e => setRevSubject(e.target.value)}
-                    onKeyDown={e => { if (e.key === "Enter") addRevision(); }}
+                  <input value={revSubject} onChange={e => setRevSubject(e.target.value)} onKeyDown={e => { if (e.key === "Enter") addRevision(); }}
                     placeholder="Subject name…"
-                    className="flex-1 dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 dark:placeholder-gray-600 placeholder-gray-400 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all"
-                  />
+                    className="flex-1 dark:bg-white/5 bg-gray-50 dark:border dark:border-white/10 border border-gray-200 rounded-xl px-3 py-2 text-xs dark:text-white text-gray-800 dark:placeholder-gray-600 placeholder-gray-400 focus:outline-none dark:focus:border-cyan-400/35 focus:border-blue-400 transition-all" />
                 </div>
                 <div className="flex items-center gap-3 mb-3">
-                  <label className="text-xs dark:text-gray-400 text-gray-500 whitespace-nowrap">
-                    Days left: <span className="font-orbitron font-bold dark:text-white text-gray-900">{revDays}</span>
-                  </label>
-                  <input
-                    type="range" min={1} max={60} step={1} value={revDays}
-                    onChange={e => setRevDays(Number(e.target.value))}
-                    className="flex-1 h-1.5 rounded-full appearance-none cursor-pointer"
-                    style={{ accentColor: "#ff1744" }}
-                  />
+                  <label className="text-xs dark:text-gray-400 text-gray-500 whitespace-nowrap">Days left: <span className="font-orbitron font-bold dark:text-white text-gray-900">{revDays}</span></label>
+                  <input type="range" min={1} max={60} step={1} value={revDays} onChange={e => setRevDays(Number(e.target.value))}
+                    className="flex-1 h-1.5 rounded-full appearance-none cursor-pointer" style={{ accentColor: "#ff1744" }} />
                 </div>
-                <button
-                  onClick={addRevision}
-                  disabled={!revSubject.trim()}
-                  className="w-full py-2.5 rounded-xl text-xs font-medium dark:bg-red-500/12 dark:border dark:border-red-500/22 dark:text-red-400 bg-red-50 border border-red-200 text-red-600 hover:dark:bg-red-500/20 hover:bg-red-100 transition-all disabled:opacity-40 flex items-center justify-center gap-1.5"
-                >
+                <button onClick={addRevision} disabled={!revSubject.trim()}
+                  className="w-full py-2.5 rounded-xl text-xs font-medium dark:bg-red-500/12 dark:border dark:border-red-500/22 dark:text-red-400 bg-red-50 border border-red-200 text-red-600 hover:dark:bg-red-500/20 hover:bg-red-100 transition-all disabled:opacity-40 flex items-center justify-center gap-1.5">
                   <Plus size={12} />Add Revision Entry
                 </button>
               </div>
-
-              {/* Revision entries */}
-              {revisions.length === 0 && (
-                <div className="text-center py-8 text-xs dark:text-gray-600 text-gray-400">
-                  No revision entries yet. Add a subject above to get AI-powered urgency recommendations.
-                </div>
-              )}
+              {revisions.length === 0 && <div className="text-center py-6 text-xs dark:text-gray-600 text-gray-400">No revision entries yet.</div>}
               <div className="space-y-3">
                 {revisions.map(rev => {
                   const r = revisionRec(rev.daysLeft);
@@ -3707,9 +4005,7 @@ function TimetablePage() {
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-2 mb-1.5">
                             <span className="text-sm font-semibold dark:text-white text-gray-900 truncate">{rev.subject}</span>
-                            <span className={`text-[10px] font-orbitron font-bold px-2 py-0.5 rounded-full`} style={{ color: r.bar, background: r.bar + "22", border: `1px solid ${r.bar}44` }}>
-                              {r.label}
-                            </span>
+                            <span className="text-[10px] font-orbitron font-bold px-2 py-0.5 rounded-full" style={{ color: r.bar, background: r.bar + "22", border: `1px solid ${r.bar}44` }}>{r.label}</span>
                           </div>
                           <p className="text-xs dark:text-gray-400 text-gray-500 mb-2">{r.intensity}</p>
                           <div className="flex items-center gap-3">
@@ -3720,10 +4016,9 @@ function TimetablePage() {
                           </div>
                           <p className="text-xs dark:text-gray-500 text-gray-400 mt-1.5">Recommended: <span className="dark:text-white text-gray-800 font-medium">{r.hoursDay}</span></p>
                         </div>
-                        <button
-                          onClick={() => setRevisions(prev => prev.filter(x => x.id !== rev.id))}
-                          className="opacity-40 hover:opacity-80 transition-opacity flex-shrink-0"
-                        ><X size={13} className="dark:text-white text-gray-700" /></button>
+                        <button onClick={() => setRevisions(prev => prev.filter(x => x.id !== rev.id))} className="opacity-40 hover:opacity-80 transition-opacity flex-shrink-0">
+                          <X size={13} className="dark:text-white text-gray-700" />
+                        </button>
                       </div>
                     </div>
                   );
@@ -3731,12 +4026,9 @@ function TimetablePage() {
               </div>
             </div>
 
-            {/* Reset */}
-            <button
-              onClick={() => { setStep(0); setPlan(null); setRevisions([]); }}
-              className="w-full py-2.5 text-xs dark:text-gray-600 text-gray-400 hover:dark:text-red-400 hover:text-red-500 transition-colors flex items-center justify-center gap-1.5"
-            >
-              <Trash2 size={11} />Start Over
+            <button onClick={clearPlan}
+              className="w-full py-2.5 text-xs dark:text-gray-600 text-gray-400 hover:dark:text-red-400 hover:text-red-500 transition-colors flex items-center justify-center gap-1.5">
+              <Trash2 size={11} />Remove Plan & Start Over
             </button>
           </div>
         )}
